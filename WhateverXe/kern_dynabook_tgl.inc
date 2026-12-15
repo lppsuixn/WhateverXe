@@ -8,11 +8,6 @@
 
 namespace {
 
-inline bool dynabookArgPresent(const char *name) {
-	char buf[64] {};
-	return PE_parse_boot_argn(name, buf, sizeof(buf));
-}
-
 inline void dynabookPatchBytes(void *dst, const void *src, size_t len) {
 	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) == KERN_SUCCESS) {
 		lilu_os_memcpy(dst, src, len);
@@ -24,7 +19,7 @@ inline void dynabookPatchBytes(void *dst, const void *src, size_t len) {
 
 void XE::installDynabookDisplayFixes(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
 	// 1. -wex-hdmi-clock600: raise 300 MHz TMDS limit to 600 MHz when getOnlineInfo layout matches
-	if (dynabookArgPresent("-wex-hdmi-clock600")) {
+	if (checkKernelArgument("-wex-hdmi-clock600")) {
 		static const uint8_t findA[28] {
 			0x83, 0xf9, 0x02, 0x75, 0x64, 0x48, 0xff, 0x05, 0xbf, 0xb2, 0x0a, 0x00, 0x48, 0xc7,
 			0x83, 0x68, 0x43, 0x00, 0x00, 0x00, 0xa3, 0xe1, 0x11, 0xe9, 0xad, 0x02, 0x00, 0x00
@@ -59,10 +54,10 @@ void XE::installDynabookDisplayFixes(KernelPatcher &patcher, size_t index, mach_
 	}
 
 	// 2. -wex-hdmi-scdc-write
-	dynabookTGL.hdmiSCDC = dynabookArgPresent("-wex-hdmi-scdc-write") && orgTGLGMBus != 0;
+	dynabookTGL.hdmiSCDC = checkKernelArgument("-wex-hdmi-scdc-write") && orgTGLGMBus != 0;
 
 	// 3. -wex-cdclk-sanitize
-	if (dynabookArgPresent("-wex-cdclk-sanitize") && orgTGLRegisterRead != 0) {
+	if (checkKernelArgument("-wex-cdclk-sanitize") && orgTGLRegisterRead != 0) {
 		dynabookTGL.orgDisableCDClock = patcher.solveSymbol<mach_vm_address_t>(
 			index, "__ZN31AppleIntelFramebufferController14disableCDClockEv", address, size);
 		patcher.clearError();
@@ -79,7 +74,7 @@ void XE::installDynabookDisplayFixes(KernelPatcher &patcher, size_t index, mach_
 	}
 
 	// 4. -wex-blfix / -wex-blmax / -wex-blmin
-	if (dynabookArgPresent("-wex-blfix") && orgTGLRegisterRead != 0 && orgTGLRegisterWrite != 0) {
+	if (checkKernelArgument("-wex-blfix") && orgTGLRegisterRead != 0 && orgTGLRegisterWrite != 0) {
 		dynabookTGL.blFix = true;
 		uint32_t val = 0;
 		if (PE_parse_boot_argn("-wex-blmax", &val, sizeof(val)) && val != 0) {
