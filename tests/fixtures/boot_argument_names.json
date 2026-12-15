@@ -150,5 +150,11 @@
   "-wex-display13-offline": [],
   "-wex-dsi-hdmi-test": [],
   "-wex-dsi-power-test": [],
-  "-wex-no-edp": []
+  "-wex-no-edp": [],
+  "-wex-hdmi-clock600": [],
+  "-wex-hdmi-scdc-write": [],
+  "-wex-cdclk-sanitize": [],
+  "-wex-blfix": [],
+  "-wex-blmax": [],
+  "-wex-blmin": []
 }
