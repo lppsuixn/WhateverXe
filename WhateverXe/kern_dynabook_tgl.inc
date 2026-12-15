@@ -1,0 +1,231 @@
+//
+//  kern_dynabook_tgl.inc
+//  WhateverXe
+//
+//  Dynabook G83/HS (Tiger Lake) display fixes:
+//  -wex-hdmi-clock600, -wex-hdmi-scdc-write, -wex-cdclk-sanitize, -wex-blfix/-wex-blmin/-wex-blmax
+//
+
+namespace {
+
+inline bool dynabookArgPresent(const char *name) {
+	char buf[64] {};
+	return PE_parse_boot_argn(name, buf, sizeof(buf));
+}
+
+inline void dynabookPatchBytes(void *dst, const void *src, size_t len) {
+	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) == KERN_SUCCESS) {
+		lilu_os_memcpy(dst, src, len);
+		MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
+	}
+}
+
+} // namespace
+
+void XE::installDynabookDisplayFixes(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	// 1. -wex-hdmi-clock600: raise 300 MHz TMDS limit to 600 MHz when getOnlineInfo layout matches
+	if (dynabookArgPresent("-wex-hdmi-clock600")) {
+		static const uint8_t findA[28] {
+			0x83, 0xf9, 0x02, 0x75, 0x64, 0x48, 0xff, 0x05, 0xbf, 0xb2, 0x0a, 0x00, 0x48, 0xc7,
+			0x83, 0x68, 0x43, 0x00, 0x00, 0x00, 0xa3, 0xe1, 0x11, 0xe9, 0xad, 0x02, 0x00, 0x00
+		};
+		static const uint8_t repA[28] {
+			0x83, 0xf9, 0x02, 0x75, 0x64, 0x48, 0xff, 0x05, 0xbf, 0xb2, 0x0a, 0x00, 0x48, 0xc7,
+			0x83, 0x68, 0x43, 0x00, 0x00, 0x00, 0x46, 0xc3, 0x23, 0xe9, 0xad, 0x02, 0x00, 0x00
+		};
+		static const uint8_t findB[19] {
+			0xb9, 0x00, 0xa3, 0xe1, 0x11, 0x4c, 0x8d, 0xab, 0x68, 0x43, 0x00, 0x00, 0x48, 0x89,
+			0x8b, 0x68, 0x43, 0x00, 0x00
+		};
+		static const uint8_t repB[19] {
+			0xb9, 0x00, 0x46, 0xc3, 0x23, 0x4c, 0x8d, 0xab, 0x68, 0x43, 0x00, 0x00, 0x48, 0x89,
+			0x8b, 0x68, 0x43, 0x00, 0x00
+		};
+		auto onlineFn = patcher.solveSymbol<mach_vm_address_t>(
+			index, "__ZN21AppleIntelFramebuffer13getOnlineInfoEP21AppleIntelDisplayPathPhS2_", address, size);
+		patcher.clearError();
+		if (onlineFn == address + 0x2E232 && size >= 0x2E981) {
+			auto ptrA = reinterpret_cast<uint8_t *>(address + 0x2E76D);
+			auto ptrB = reinterpret_cast<uint8_t *>(address + 0x2E96D);
+			if (!memcmp(ptrA, findA, sizeof(findA)) && !memcmp(ptrB, findB, sizeof(findB))) {
+				dynabookPatchBytes(ptrA, repA, sizeof(repA));
+				dynabookPatchBytes(ptrB, repB, sizeof(repB));
+			} else {
+				DBGLOG("igfx", "Dynabook HDMI clock limit remains unqualified");
+			}
+		} else {
+			DBGLOG("igfx", "Dynabook HDMI clock limit remains unqualified");
+		}
+	}
+
+	// 2. -wex-hdmi-scdc-write
+	dynabookTGL.hdmiSCDC = dynabookArgPresent("-wex-hdmi-scdc-write") && orgTGLGMBus != 0;
+
+	// 3. -wex-cdclk-sanitize
+	if (dynabookArgPresent("-wex-cdclk-sanitize") && orgTGLRegisterRead != 0) {
+		dynabookTGL.orgDisableCDClock = patcher.solveSymbol<mach_vm_address_t>(
+			index, "__ZN31AppleIntelFramebufferController14disableCDClockEv", address, size);
+		patcher.clearError();
+		dynabookTGL.orgSetCDClock = patcher.solveSymbol<mach_vm_address_t>(
+			index, "__ZN31AppleIntelFramebufferController19setCDClockFrequencyEy", address, size);
+		patcher.clearError();
+		if (dynabookTGL.orgDisableCDClock && dynabookTGL.orgSetCDClock) {
+			KernelPatcher::RouteRequest route(
+				"__ZN31AppleIntelFramebufferController21probeCDClockFrequencyEv",
+				wrapTGLCDClockProbe, dynabookTGL.orgProbeCDClock);
+			patcher.routeMultiple(index, &route, 1, address, size);
+			patcher.clearError();
+		}
+	}
+
+	// 4. -wex-blfix / -wex-blmax / -wex-blmin
+	if (dynabookArgPresent("-wex-blfix") && orgTGLRegisterRead != 0 && orgTGLRegisterWrite != 0) {
+		dynabookTGL.blFix = true;
+		uint32_t val = 0;
+		if (PE_parse_boot_argn("-wex-blmax", &val, sizeof(val)) && val != 0) {
+			dynabookTGL.blMax = val;
+		}
+		PE_parse_boot_argn("-wex-blmin", &dynabookTGL.blMin, sizeof(dynabookTGL.blMin));
+	} else {
+		dynabookTGL.blFix = false;
+	}
+}
+
+void XE::wrapTGLCDClockProbe(void *controller) {
+	auto self = callbackXE;
+	auto probe = FunctionCast(wrapTGLCDClockProbe, self->dynabookTGL.orgProbeCDClock);
+	if (!controller || controller != self->tglObservationController) {
+		probe(controller);
+		return;
+	}
+	auto access = *reinterpret_cast<void **>(static_cast<uint8_t *>(controller) + 0xC40);
+	if (!access) {
+		probe(controller);
+		return;
+	}
+	auto readReg = FunctionCast(wrapTGLRegisterRead, self->orgTGLRegisterRead);
+	uint32_t raw = readReg(access, 0x46000);
+	if (raw != 0xFFFFFFFFU) {
+		uint32_t cdclk = raw & 0x7FFU;
+		const bool valid =
+			cdclk == 0x264 || cdclk == 0x26E ||
+			cdclk == 0x44E || cdclk == 0x457 || cdclk == 0x458 ||
+			cdclk == 0x50E || cdclk == 0x518;
+		if (!valid) {
+			uint32_t dssm = readReg(access, 0x51004);
+			uint32_t refIdx = dssm >> 29;
+			if (refIdx <= 2) {
+				static const uint64_t safeRates[3] {0x4DD1E000ULL, 0x4D3F6400ULL, 0x4DD1E000ULL};
+				FunctionCast(wrapTGLCDClockProbe, self->dynabookTGL.orgDisableCDClock)(controller);
+				reinterpret_cast<void (*)(void *, uint64_t)>(self->dynabookTGL.orgSetCDClock)(controller, safeRates[refIdx]);
+			}
+		}
+	}
+	probe(controller);
+}
+
+uint32_t XE::tglBacklightWrite(void *access, unsigned long reg, uint32_t value) {
+	auto self = callbackXE;
+	if (!self->dynabookTGL.blFix || !access || !self->tglObservationController) return value;
+	auto ctlAccess = *reinterpret_cast<void **>(static_cast<uint8_t *>(self->tglObservationController) + 0xC40);
+	if (access != ctlAccess) return value;
+
+	if (self->dynabookTGL.cachedPeriod == 0) {
+		uint32_t period = FunctionCast(wrapTGLRegisterRead, self->orgTGLRegisterRead)(access, 0xC8254);
+		if (period != 0xFFFFFFFFU) self->dynabookTGL.cachedPeriod = period;
+	}
+
+	if (reg == 0xC8254) {
+		if (value != 0) self->dynabookTGL.driverMax = value;
+		return self->dynabookTGL.cachedPeriod != 0 ? self->dynabookTGL.cachedPeriod : value;
+	}
+
+	if (reg == 0xC8258) {
+		uint32_t maxIn = self->dynabookTGL.driverMax ? self->dynabookTGL.driverMax : self->dynabookTGL.blMax;
+		uint32_t period = self->dynabookTGL.cachedPeriod;
+		if (period != 0 && maxIn != 0 && maxIn != period) {
+			uint32_t minOut = (self->dynabookTGL.blMin < period) ? self->dynabookTGL.blMin : 0;
+			uint64_t scaled = (static_cast<uint64_t>(period - minOut) * value) / maxIn + minOut;
+			return scaled >= period ? period : static_cast<uint32_t>(scaled);
+		}
+	}
+	return value;
+}
+
+uint32_t XE::tglSCDCTransfer(void *controller, uint32_t bus, uint8_t &val, bool write) {
+	uint8_t req[0x78] {};
+	*reinterpret_cast<uint32_t *>(req + 0x20) = 2; // subaddress mode
+	*reinterpret_cast<uint32_t *>(req + 0x28) = 1; // 1 byte
+	if (write) {
+		*reinterpret_cast<uint32_t *>(req + 0x00) = 1;    // kIOI2CSimpleTransactionType
+		*reinterpret_cast<uint32_t *>(req + 0x08) = 0xA8; // SCDC slave address
+		req[0x10] = 0x20;                                 // SCDC TMDS_CONFIG
+		*reinterpret_cast<uint8_t **>(req + 0x44) = &val;
+	} else {
+		*reinterpret_cast<uint32_t *>(req + 0x04) = 1;
+		*reinterpret_cast<uint32_t *>(req + 0x0C) = 0xA8;
+		req[0x11] = 0x20;
+		*reinterpret_cast<uint32_t *>(req + 0x38) = 1;
+		*reinterpret_cast<uint8_t **>(req + 0x4C) = &val;
+	}
+	uint32_t err = FunctionCast(wrapTGLGMBus, callbackXE->orgTGLGMBus)(controller, bus, 0, req);
+	if (err == 0) err = *reinterpret_cast<uint32_t *>(req + 0x1C);
+	return err;
+}
+
+uint32_t XE::tglLightUpHDMI(void *controller, void *fb, void *path, const void *timing) {
+	auto self = callbackXE;
+	auto org = FunctionCast(wrapTGLLightUpTMDS, self->orgTGLLightUpTMDS);
+	if (!self->dynabookTGL.hdmiSCDC || !controller || !fb || !path || !timing ||
+	    controller != self->tglObservationController ||
+	    *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC) != 1) {
+		return org(controller, fb, path, timing);
+	}
+
+	auto p = static_cast<uint8_t *>(path);
+	auto port = *reinterpret_cast<uint8_t **>(p + 0x3648);
+	auto config = port ? *reinterpret_cast<uint32_t **>(port + 0x548) : nullptr;
+	if (!config || config[0] != 1 || config[1] != 2 || config[2] != 2 || config[3] != 0 || config[4] != 0x800 ||
+	    (config[5] != 0x202 && (config[5] & 0xB) != 2) ||
+	    *reinterpret_cast<uint32_t *>(p + 0x3640) != 1 ||
+	    (*reinterpret_cast<uint16_t *>(p + 0x12E) & 0x770) != 0) {
+		return org(controller, fb, path, timing);
+	}
+
+	uint64_t clock = *reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(timing) + 0x28);
+	if (clock <= 340000000ULL || clock > 600000000ULL) {
+		return org(controller, fb, path, timing);
+	}
+
+	if (!__sync_bool_compare_and_swap(&self->dynabookTGL.scdcLock, 0, 1)) {
+		return org(controller, fb, path, timing);
+	}
+
+	uint32_t bus = config[1];
+	uint32_t savedFlags = *reinterpret_cast<uint32_t *>(p + 0x12C);
+	uint8_t savedSCDC = 0;
+	uint32_t result = 0;
+
+	if (tglSCDCTransfer(controller, bus, savedSCDC, false) == 0) {
+		uint8_t target = savedSCDC | 0x03;
+		uint8_t verify = 0;
+		if (tglSCDCTransfer(controller, bus, target, true) == 0 &&
+		    tglSCDCTransfer(controller, bus, verify, false) == 0 &&
+		    (verify & 0x03) == 0x03) {
+			*reinterpret_cast<uint8_t *>(p + 0x12C) |= 0x11;
+			result = org(controller, fb, path, timing);
+			if (result != 0) {
+				*reinterpret_cast<uint32_t *>(p + 0x12C) = savedFlags;
+				tglSCDCTransfer(controller, bus, savedSCDC, true);
+			}
+		} else {
+			tglSCDCTransfer(controller, bus, savedSCDC, true);
+			result = org(controller, fb, path, timing);
+		}
+	} else {
+		result = org(controller, fb, path, timing);
+	}
+
+	__sync_lock_test_and_set(&self->dynabookTGL.scdcLock, 0);
+	return result;
+}

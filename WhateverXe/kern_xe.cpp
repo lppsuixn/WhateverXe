@@ -14732,6 +14732,8 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				patcher.clearError();
 			}
 
+			installDynabookDisplayFixes(patcher, index, address, size);
+
 			tglMEILock = IOSimpleLockAlloc();
 			if (tglMEILock) {
 				KernelPatcher::RouteRequest observations[] {
@@ -20821,7 +20823,7 @@ uint32_t XE::wrapTGLLightUpTMDS(void *controller, void *fb, void *path, const vo
 	auto plane = path ? *reinterpret_cast<void **>(static_cast<uint8_t *>(path) + 0x32C8) : nullptr;
 	tglObservePath(nullptr, path, 7, false, 0, 0, caller);
 	tglObserveScanout(fb, plane, 7, false, 0);
-	const auto r = FunctionCast(wrapTGLLightUpTMDS, callbackXE->orgTGLLightUpTMDS)(controller, fb, path, timing);
+	const auto r = tglLightUpHDMI(controller, fb, path, timing);
 	tglObservePath(nullptr, path, 7, true, r, 0, caller);
 	tglObserveScanout(fb, plane, 7, true, r);
 	return r;
@@ -21488,6 +21490,7 @@ void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
 		reinterpret_cast<uintptr_t>(__builtin_return_address(0))) : nullptr;
  const bool trace=tglTransitionRegister(reg);
  if(trace)tglTransitionRecord(36,false,access,reg,tglConnectionCaller(__builtin_return_address(0)),value);
+	value = tglBacklightWrite(access, reg, value);
 	FunctionCast(wrapTGLRegisterWrite, callbackXE->orgTGLRegisterWrite)(access, reg, value);
  // Sample PWM only at a native duty write while its caller owns power.
  // IORegistry reads consume this receipt; they never touch live MMIO.
@@ -23361,3 +23364,4 @@ void XE::wrapTGLWriteDekel(void *port, uint32_t index, uint32_t value) {
 #include "kern_dsi_adapter_lifecycle.inc"
 #include "kern_display13_framebuffer_power.inc"
 #include "kern_dsi_adapter_diagnostics.inc"
+#include "kern_dynabook_tgl.inc"

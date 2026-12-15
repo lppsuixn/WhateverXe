@@ -28,6 +28,7 @@
 #include "kern_xelp_platform.hpp"
 #include "kern_xelp_sst_program.hpp"
 #include "kern_vbt.hpp"
+#include "kern_dynabook.hpp"
 #include "kern_alderlake_s.hpp"
 #include "kern_xelp_panel_pwm.hpp"
 #include "kern_xelp_donor.hpp"
@@ -872,6 +873,13 @@ private:
 	static bool tglDekelAccess(void *port, uint32_t index, bool write, uint32_t &value);
 	bool tglPlatformNVRAMReady {false};
 	bool tglFramebufferInitReady {false};
+
+	DynabookTGL::State dynabookTGL {};
+	void installDynabookDisplayFixes(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+	static void wrapTGLCDClockProbe(void *controller);
+	static uint32_t tglBacklightWrite(void *access, unsigned long reg, uint32_t value);
+	static uint32_t tglSCDCTransfer(void *controller, uint32_t bus, uint8_t &val, bool write);
+	static uint32_t tglLightUpHDMI(void *controller, void *fb, void *path, const void *timing);
  // The donor layer owns its hooks once, before the hardware backend runs.
  bool framebufferDonorAttempted {},framebufferDonorCommonReady {},framebufferBackendInstalled {};
  mach_vm_address_t orgFramebufferStart {},orgFramebufferInit {},orgFramebufferComputeLanes {},framebufferLaneCaller {};
