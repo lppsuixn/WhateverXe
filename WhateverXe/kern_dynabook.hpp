@@ -26,8 +26,11 @@ struct State {
 	volatile uint32_t scdcLock {0};
 
 	bool edpWakeCycle {false};
+	bool lidRefresh {false};
 	bool wakeCycleArmed {false};
 	uint32_t wakeCycleCount {0};
+	uint32_t lidRefreshCount {0};
+	IOService *lidService {};
 	mach_vm_address_t orgFBPowerState {};
 
 	mach_vm_address_t orgDisableCDClock {};

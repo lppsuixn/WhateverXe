@@ -157,5 +157,6 @@
   "-wex-blfix": [],
   "-wex-blmax": [],
   "-wex-blmin": [],
-  "-wex-edp-wake-cycle": []
+  "-wex-edp-wake-cycle": [],
+  "-wex-lid-refresh": []
 }

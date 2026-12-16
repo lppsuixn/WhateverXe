@@ -6,6 +6,8 @@
 //  -wex-hdmi-clock600, -wex-hdmi-scdc-write, -wex-cdclk-sanitize, -wex-blfix/-wex-blmin/-wex-blmax
 //
 
+#include <IOKit/acpi/IOACPITypes.h>
+
 namespace {
 
 inline void dynabookPatchBytes(void *dst, const void *src, size_t len) {
@@ -85,13 +87,22 @@ void XE::installDynabookDisplayFixes(KernelPatcher &patcher, size_t index, mach_
 		dynabookTGL.blFix = false;
 	}
 
-	// 5. -wex-edp-wake-cycle: replay 0 -> 2 -> 1 -> 2 on internal eDP Sleep->Wake
-	if (checkKernelArgument("-wex-edp-wake-cycle")) {
+	// 5. -wex-edp-wake-cycle / -wex-lid-refresh
+	const bool wantWakeCycle = checkKernelArgument("-wex-edp-wake-cycle");
+	const bool wantLidRefresh = checkKernelArgument("-wex-lid-refresh");
+	if (wantWakeCycle || wantLidRefresh) {
 		KernelPatcher::RouteRequest route(
 			"__ZN21AppleIntelFramebuffer24setFramebufferPowerStateEj",
 			wrapTGLFBPowerState, dynabookTGL.orgFBPowerState);
-		dynabookTGL.edpWakeCycle = patcher.routeMultiple(index, &route, 1, address, size);
-		IORegistryEntry::getRegistryRoot()->setProperty("DynabookEDPWakeCycleReady", dynabookTGL.edpWakeCycle);
+		const bool routed = patcher.routeMultiple(index, &route, 1, address, size);
+		dynabookTGL.edpWakeCycle = routed && wantWakeCycle;
+		dynabookTGL.lidRefresh = routed && wantLidRefresh;
+		if (wantWakeCycle) {
+			IORegistryEntry::getRegistryRoot()->setProperty("DynabookEDPWakeCycleReady", dynabookTGL.edpWakeCycle);
+		}
+		if (wantLidRefresh) {
+			IORegistryEntry::getRegistryRoot()->setProperty("DynabookLidRefreshReady", dynabookTGL.lidRefresh);
+		}
 		patcher.clearError();
 	}
 }
@@ -238,7 +249,7 @@ uint32_t XE::tglLightUpHDMI(void *controller, void *fb, void *path, const void *
 uint64_t XE::wrapTGLFBPowerState(void *fb, uint32_t value) {
 	auto self = callbackXE;
 	auto org = FunctionCast(wrapTGLFBPowerState, self->dynabookTGL.orgFBPowerState);
-	if (!fb || !self->dynabookTGL.edpWakeCycle) return org(fb, value);
+	if (!fb || (!self->dynabookTGL.edpWakeCycle && !self->dynabookTGL.lidRefresh)) return org(fb, value);
 
 	auto ctl = *reinterpret_cast<void **>(static_cast<uint8_t *>(fb) + 0x1D0);
 	const bool dedicated = ctl && ctl == self->tglObservationController &&
@@ -256,6 +267,38 @@ uint64_t XE::wrapTGLFBPowerState(void *fb, uint32_t value) {
 	if (stateBefore != 0) return org(fb, value);
 
 	self->dynabookTGL.wakeCycleArmed = false;
+
+	if (self->dynabookTGL.lidRefresh) {
+		if (!self->dynabookTGL.lidService) {
+			if (auto dict = IOService::serviceMatching("AppleACPILid")) {
+				if (auto iter = IOService::getMatchingServices(dict)) {
+					if (auto obj = iter->getNextObject()) {
+						if (auto svc = OSDynamicCast(IOService, obj)) {
+							svc->retain();
+							self->dynabookTGL.lidService = svc;
+						}
+					}
+					iter->release();
+				}
+				dict->release();
+			}
+		}
+		if (self->dynabookTGL.lidService) {
+			auto provider = self->dynabookTGL.lidService->getProvider();
+			self->dynabookTGL.lidService->message(
+				kIOACPIMessageDeviceNotification,
+				provider,
+				reinterpret_cast<void *>(static_cast<uintptr_t>(0x80)));
+			IORegistryEntry::getRegistryRoot()->setProperty(
+				"DynabookLidRefreshCount",
+				++self->dynabookTGL.lidRefreshCount, 32);
+		}
+	}
+
+	if (!self->dynabookTGL.edpWakeCycle) {
+		return org(fb, 2);
+	}
+
 	const uint64_t native = org(fb, 2);
 	org(fb, 1);
 	const uint64_t cycled = org(fb, 2);
