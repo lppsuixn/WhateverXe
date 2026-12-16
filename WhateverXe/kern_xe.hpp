@@ -880,6 +880,7 @@ private:
 	static uint32_t tglBacklightWrite(void *access, unsigned long reg, uint32_t value);
 	static uint32_t tglSCDCTransfer(void *controller, uint32_t bus, uint8_t &val, bool write);
 	static uint32_t tglLightUpHDMI(void *controller, void *fb, void *path, const void *timing);
+	static uint64_t wrapTGLFBPowerState(void *fb, uint32_t value);
  // The donor layer owns its hooks once, before the hardware backend runs.
  bool framebufferDonorAttempted {},framebufferDonorCommonReady {},framebufferBackendInstalled {};
  mach_vm_address_t orgFramebufferStart {},orgFramebufferInit {},orgFramebufferComputeLanes {},framebufferLaneCaller {};

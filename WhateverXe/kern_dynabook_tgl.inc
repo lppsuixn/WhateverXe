@@ -84,6 +84,16 @@ void XE::installDynabookDisplayFixes(KernelPatcher &patcher, size_t index, mach_
 	} else {
 		dynabookTGL.blFix = false;
 	}
+
+	// 5. -wex-edp-wake-cycle: replay 0 -> 2 -> 1 -> 2 on internal eDP Sleep->Wake
+	if (checkKernelArgument("-wex-edp-wake-cycle")) {
+		KernelPatcher::RouteRequest route(
+			"__ZN21AppleIntelFramebuffer24setFramebufferPowerStateEj",
+			wrapTGLFBPowerState, dynabookTGL.orgFBPowerState);
+		dynabookTGL.edpWakeCycle = patcher.routeMultiple(index, &route, 1, address, size);
+		IORegistryEntry::getRegistryRoot()->setProperty("DynabookEDPWakeCycleReady", dynabookTGL.edpWakeCycle);
+		patcher.clearError();
+	}
 }
 
 void XE::wrapTGLCDClockProbe(void *controller) {
@@ -223,4 +233,39 @@ uint32_t XE::tglLightUpHDMI(void *controller, void *fb, void *path, const void *
 
 	__sync_lock_test_and_set(&self->dynabookTGL.scdcLock, 0);
 	return result;
+}
+
+uint64_t XE::wrapTGLFBPowerState(void *fb, uint32_t value) {
+	auto self = callbackXE;
+	auto org = FunctionCast(wrapTGLFBPowerState, self->dynabookTGL.orgFBPowerState);
+	if (!fb || !self->dynabookTGL.edpWakeCycle) return org(fb, value);
+
+	auto ctl = *reinterpret_cast<void **>(static_cast<uint8_t *>(fb) + 0x1D0);
+	const bool dedicated = ctl && ctl == self->tglObservationController &&
+	    fb == *reinterpret_cast<void **>(static_cast<uint8_t *>(ctl) + 0xD60);
+	const uint32_t index = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC);
+	if (!dedicated || index != 0) return org(fb, value);
+
+	if (value == 0) {
+		self->dynabookTGL.wakeCycleArmed = true;
+		return org(fb, 0);
+	}
+	if (value != 2 || !self->dynabookTGL.wakeCycleArmed) return org(fb, value);
+
+	const uint32_t stateBefore = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x4284);
+	if (stateBefore != 0) return org(fb, value);
+
+	self->dynabookTGL.wakeCycleArmed = false;
+	const uint64_t native = org(fb, 2);
+	org(fb, 1);
+	const uint64_t cycled = org(fb, 2);
+	const uint32_t stateAfter = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x4284);
+	uint32_t record[4] {
+		++self->dynabookTGL.wakeCycleCount,
+		static_cast<uint32_t>(native),
+		static_cast<uint32_t>(cycled),
+		stateAfter
+	};
+	IORegistryEntry::getRegistryRoot()->setProperty("DynabookEDPWakeCycle", record, sizeof(record));
+	return cycled;
 }

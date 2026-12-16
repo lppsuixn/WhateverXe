@@ -25,6 +25,11 @@ struct State {
 	bool hdmiSCDC {false};
 	volatile uint32_t scdcLock {0};
 
+	bool edpWakeCycle {false};
+	bool wakeCycleArmed {false};
+	uint32_t wakeCycleCount {0};
+	mach_vm_address_t orgFBPowerState {};
+
 	mach_vm_address_t orgDisableCDClock {};
 	mach_vm_address_t orgSetCDClock {};
 	mach_vm_address_t orgProbeCDClock {};

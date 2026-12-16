@@ -156,5 +156,6 @@
   "-wex-cdclk-sanitize": [],
   "-wex-blfix": [],
   "-wex-blmax": [],
-  "-wex-blmin": []
+  "-wex-blmin": [],
+  "-wex-edp-wake-cycle": []
 }
