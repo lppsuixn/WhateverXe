@@ -8,6 +8,7 @@
 #ifndef kern_dynabook_hpp
 #define kern_dynabook_hpp
 
+#include <IOKit/IOService.h>
 #include <Headers/kern_patcher.hpp>
 #include <Headers/kern_mach.hpp>
 #include <Headers/kern_util.hpp>
