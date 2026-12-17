@@ -7,7 +7,6 @@
 //
 
 #include <IOKit/acpi/IOACPITypes.h>
-#include <IOKit/acpi/IOACPIPlatformDevice.h>
 
 namespace {
 
@@ -286,36 +285,13 @@ uint64_t XE::wrapTGLFBPowerState(void *fb, uint32_t value) {
 		}
 		if (self->dynabookTGL.lidService) {
 			auto provider = self->dynabookTGL.lidService->getProvider();
-			auto acpiDev = OSDynamicCast(IOACPIPlatformDevice, provider);
-			auto pmRoot = reinterpret_cast<IORegistryEntry *>(IOService::getPMRootDomain());
-			auto readClamshell = [pmRoot]() -> uint32_t {
-				if (!pmRoot) return 2;
-				auto prop = pmRoot->getProperty("AppleClamshellState");
-				if (!prop) return 2;
-				return prop == kOSBooleanTrue ? 1 : 0;
-			};
-			UInt32 lidBefore = 0xFFFFFFFFU, lidAfter = 0xFFFFFFFFU;
-			IOReturn evalRet = acpiDev ? acpiDev->evaluateInteger("_LID", &lidBefore) : kIOReturnNotFound;
-			uint32_t clamshellBefore = readClamshell();
-
 			self->dynabookTGL.lidService->message(
 				kIOACPIMessageDeviceNotification,
 				provider,
 				reinterpret_cast<void *>(static_cast<uintptr_t>(0x80)));
-
-			if (acpiDev) acpiDev->evaluateInteger("_LID", &lidAfter);
-			uint32_t clamshellAfter = readClamshell();
-			uint32_t count = ++self->dynabookTGL.lidRefreshCount;
-			uint32_t trace[6] {
-				count,
-				static_cast<uint32_t>(evalRet),
-				lidBefore,
-				clamshellBefore,
-				lidAfter,
-				clamshellAfter
-			};
-			IORegistryEntry::getRegistryRoot()->setProperty("DynabookLidRefreshCount", count, 32);
-			IORegistryEntry::getRegistryRoot()->setProperty("DynabookLidTrace", trace, sizeof(trace));
+			IORegistryEntry::getRegistryRoot()->setProperty(
+				"DynabookLidRefreshCount",
+				++self->dynabookTGL.lidRefreshCount, 32);
 		}
 	}
 
