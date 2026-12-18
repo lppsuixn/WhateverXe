@@ -857,11 +857,18 @@ invalid planned lane count must return `kIOReturnNotReady` before native
 the native path. These are CPU admission checks and do not claim an eDP wake or
 link-training hardware result.
 
-`dynabook_lid_policy` executes the production clamshell decision and verifies
-that input wake, a stuck closed clamshell property and a physically open lid
-are all required before the root-domain clamshell-open notification. The
-source check requires the worker to evaluate ACPI `_LID`; a genuinely closed
-lid must not be converted into a synthetic open event.
+`dynabook_lid_policy` executes the production clamshell decision: an internal
+PS/2 keyboard or I2C trackpad wake while `AppleClamshellState` is still closed
+must produce the root-domain clamshell-open notification, including when ACPI
+`_LID` is stale closed after a Deep Idle sleep whose EC GPE query was missed.
+The internal input wake is the workaround's open-lid evidence; the source check
+rejects gating the refresh on `_LID` or `AppleACPILid`. A non-input wake with
+the clamshell property closed must not synthesize the open notification. This
+is a workaround, not proof of the physical state: a closed-lid trackpad click
+also advances the input counters, so the check can synthesize an open
+notification in that case. Replaying the pending EC query at wake is the
+proper low-power fix. This CPU check does not exercise ACPI evaluation, IOKit
+delivery or the panel; a long-sleep hardware run is required.
 
 `dynabook_scdc_request` compiles the production SCDC I2C helper against the
 native `IOI2CRequest` layout and checks the write/read direction fields, SCDC

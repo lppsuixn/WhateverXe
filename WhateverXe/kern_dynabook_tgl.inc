@@ -6,37 +6,21 @@
 //  -wex-hdmi-clock600, -wex-hdmi-scdc-write, -wex-cdclk-sanitize, -wex-blfix/-wex-blmin/-wex-blmax
 //
 
-#include <IOKit/acpi/IOACPIPlatformDevice.h>
-#include <IOKit/acpi/IOACPITypes.h>
 #include <IOKit/i2c/IOI2CInterface.h>
 
 namespace {
 
-inline bool dynabookShouldRefreshClamshell(bool inputWoke, bool clamshellClosed, bool lidOpen) {
-	return inputWoke && clamshellClosed && lidOpen;
-}
-
-inline bool dynabookLidIsOpen() {
-	auto matching = IOService::serviceMatching("AppleACPILid");
-	if (!matching) return false;
-	auto services = IOService::getMatchingServices(matching);
-	matching->release();
-	if (!services) return false;
-	bool evaluated = false;
-	bool open = false;
-	while (auto object = services->getNextObject()) {
-		auto service = OSDynamicCast(IOService, object);
-		if (!service) continue;
-		auto device = OSDynamicCast(IOACPIPlatformDevice, service->getProvider());
-		UInt32 lid = 0;
-		if (device && device->evaluateInteger("_LID", &lid) == kIOReturnSuccess) {
-			open = lid != 0;
-			evaluated = true;
-			break;
-		}
-	}
-	services->release();
-	return evaluated && open;
+// Treat a Deep Idle wake from the internal PS/2 keyboard or the internal I2C
+// trackpad as open-lid evidence. This works around a missed EC lid query:
+// the firmware _LID variable is updated by the EC query that the EC GPE
+// normally delivers, and that query can be missed when macOS leaves the EC
+// GPE disabled during the halt. _LID then stays 0 while the lid is open.
+// This is not proof of the physical state: internal input can also occur
+// with the lid closed (a trackpad click). Replaying the pending EC query at
+// wake is the proper fix; this refresh only repairs the resulting software
+// clamshell state.
+inline bool dynabookShouldRefreshClamshell(bool inputWoke, bool clamshellClosed) {
+	return inputWoke && clamshellClosed;
 }
 
 inline void readInputWakeCounts(uint32_t &tpWakes, uint32_t &kbdWakes) {
@@ -85,7 +69,7 @@ void XE::dynabookLidWakeWorker(thread_call_param_t param0, thread_call_param_t) 
 	if (prop) prop->release();
 
 	if (!closed) return;
-	if (dynabookShouldRefreshClamshell(inputWoke, closed, dynabookLidIsOpen())) {
+	if (dynabookShouldRefreshClamshell(inputWoke, closed)) {
 		pmRoot->receivePowerNotification(kIOPMClamshellOpened);
 		if (auto root = IORegistryEntry::getRegistryRoot()) {
 			root->setProperty("DynabookLidRefreshCount", ++self->dynabookTGL.lidRefreshCount, 32);

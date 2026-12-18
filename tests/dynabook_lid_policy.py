@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lid refresh may only notify clamshell-open when the physical lid is open."""
+"""Lid refresh uses internal keyboard/trackpad wake, not the stale ACPI _LID."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,24 +8,27 @@ root = Path(__file__).resolve().parents[1]
 source = (root / 'WhateverXe/kern_dynabook_tgl.inc').read_text()
 start = source.index('inline bool dynabookShouldRefreshClamshell(')
 helper = source[start:source.index('\n}\n', start) + 3]
-assert 'dynabookLidIsOpen()' in source, 'worker must verify the physical lid state'
-assert 'dynabookShouldRefreshClamshell(inputWoke, closed, dynabookLidIsOpen())' in source
-assert 'evaluateInteger("_LID"' in source
+assert 'dynabookShouldRefreshClamshell(inputWoke, closed)' in source
+assert 'dynabookLidIsOpen' not in source
+assert 'evaluateInteger("_LID"' not in source
 assert 'AppleClamshellState' in source and 'kIOPMClamshellOpened' in source
 
 fixture = '#include <cassert>\n' + helper + r'''
 int main() {
-    for (unsigned mask = 0; mask < 8; ++mask) {
+    for (unsigned mask = 0; mask < 4; ++mask) {
         const bool inputWoke = mask & 1;
         const bool clamshellClosed = mask & 2;
-        const bool lidOpen = mask & 4;
-        assert(dynabookShouldRefreshClamshell(inputWoke, clamshellClosed, lidOpen) ==
-            (inputWoke && clamshellClosed && lidOpen));
+        assert(dynabookShouldRefreshClamshell(inputWoke, clamshellClosed) ==
+            (inputWoke && clamshellClosed));
     }
-    // A stuck closed property while the physical lid is genuinely closed must
-    // not be converted into a synthetic clamshell-open notification.
-    assert(!dynabookShouldRefreshClamshell(true, true, false));
-    assert(dynabookShouldRefreshClamshell(true, true, true));
+    // The firmware _LID can stay closed after a Deep Idle sleep when the EC
+    // query is missed. The workaround treats internal keyboard/trackpad input
+    // as open-lid evidence, so the refresh must not consult _LID and suppress
+    // itself. This can also fire for a trackpad click with the lid closed.
+    assert(dynabookShouldRefreshClamshell(true, true));
+    // A non-input wake with the clamshell property still closed must not be
+    // converted into a synthetic clamshell-open notification.
+    assert(!dynabookShouldRefreshClamshell(false, true));
     return 0;
 }
 '''
