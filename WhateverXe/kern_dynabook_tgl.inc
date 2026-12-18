@@ -26,7 +26,16 @@ inline void readInputWakeCounts(uint32_t &tpWakes, uint32_t &kbdWakes) {
 	obj->release();
 }
 
-void dynabookLidWakeWorker(thread_call_param_t param0, thread_call_param_t) {
+inline void dynabookPatchBytes(void *dst, const void *src, size_t len) {
+	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) == KERN_SUCCESS) {
+		lilu_os_memcpy(dst, src, len);
+		MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
+	}
+}
+
+} // namespace
+
+void XE::dynabookLidWakeWorker(thread_call_param_t param0, thread_call_param_t) {
 	auto self = static_cast<XE *>(param0);
 	if (!self || !self->dynabookTGL.lidRefresh) return;
 
@@ -45,20 +54,11 @@ void dynabookLidWakeWorker(thread_call_param_t param0, thread_call_param_t) {
 
 	if (closed) {
 		pmRoot->receivePowerNotification(1U << 10); // kIOPMClamshellOpened
-		IORegistryEntry::getRegistryRoot()->setProperty(
-			"DynabookLidRefreshCount",
-			++self->dynabookTGL.lidRefreshCount, 32);
+		if (auto root = IORegistryEntry::getRegistryRoot()) {
+			root->setProperty("DynabookLidRefreshCount", ++self->dynabookTGL.lidRefreshCount, 32);
+		}
 	}
 }
-
-inline void dynabookPatchBytes(void *dst, const void *src, size_t len) {
-	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) == KERN_SUCCESS) {
-		lilu_os_memcpy(dst, src, len);
-		MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
-	}
-}
-
-} // namespace
 
 void XE::installDynabookDisplayFixes(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
 	// 1. -wex-hdmi-clock600: raise 300 MHz TMDS limit to 600 MHz when getOnlineInfo layout matches
