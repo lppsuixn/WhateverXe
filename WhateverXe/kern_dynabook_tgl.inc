@@ -60,17 +60,13 @@ void XE::dynabookLidWakeWorker(thread_call_param_t param0, thread_call_param_t) 
 	}
 }
 
-namespace {
-
-inline void scheduleLidWakeWorker(XE *self) {
+void XE::scheduleLidWakeWorker(XE *self) {
 	if (self && self->dynabookTGL.lidRefresh && self->dynabookTGL.lidWakeCall) {
 		uint64_t deadline = 0;
 		clock_interval_to_deadline(50, kMillisecondScale, &deadline);
 		thread_call_enter_delayed(self->dynabookTGL.lidWakeCall, deadline);
 	}
 }
-
-} // namespace
 
 void XE::installDynabookDisplayFixes(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
 	// 1. -wex-hdmi-clock600: raise 300 MHz TMDS limit to 600 MHz when getOnlineInfo layout matches
