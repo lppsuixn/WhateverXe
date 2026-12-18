@@ -53,12 +53,24 @@ void XE::dynabookLidWakeWorker(thread_call_param_t param0, thread_call_param_t) 
 	if (prop) prop->release();
 
 	if (closed) {
-		pmRoot->receivePowerNotification(1U << 10); // kIOPMClamshellOpened
+		pmRoot->receivePowerNotification(kIOPMClamshellOpened);
 		if (auto root = IORegistryEntry::getRegistryRoot()) {
 			root->setProperty("DynabookLidRefreshCount", ++self->dynabookTGL.lidRefreshCount, 32);
 		}
 	}
 }
+
+namespace {
+
+inline void scheduleLidWakeWorker(XE *self) {
+	if (self && self->dynabookTGL.lidRefresh && self->dynabookTGL.lidWakeCall) {
+		uint64_t deadline = 0;
+		clock_interval_to_deadline(50, kMillisecondScale, &deadline);
+		thread_call_enter_delayed(self->dynabookTGL.lidWakeCall, deadline);
+	}
+}
+
+} // namespace
 
 void XE::installDynabookDisplayFixes(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
 	// 1. -wex-hdmi-clock600: raise 300 MHz TMDS limit to 600 MHz when getOnlineInfo layout matches
@@ -296,6 +308,13 @@ uint64_t XE::wrapTGLFBPowerState(void *fb, uint32_t value) {
 	auto org = FunctionCast(wrapTGLFBPowerState, self->dynabookTGL.orgFBPowerState);
 	if (!fb || (!self->dynabookTGL.edpWakeCycle && !self->dynabookTGL.lidRefresh)) return org(fb, value);
 
+	auto fbObj = static_cast<const OSObject *>(fb);
+	auto meta = fbObj->getMetaClass();
+	if (!meta || meta->getClassSize() < 0x4B90 || !meta->getClassName() ||
+	    strcmp(meta->getClassName(), "AppleIntelFramebuffer") != 0) {
+		return org(fb, value);
+	}
+
 	auto ctl = *reinterpret_cast<void **>(static_cast<uint8_t *>(fb) + 0x1D0);
 	const bool dedicated = ctl && ctl == self->tglObservationController &&
 	    fb == *reinterpret_cast<void **>(static_cast<uint8_t *>(ctl) + 0xD60);
@@ -305,6 +324,7 @@ uint64_t XE::wrapTGLFBPowerState(void *fb, uint32_t value) {
 	if (value == 0) {
 		self->dynabookTGL.wakeCycleArmed = true;
 		if (self->dynabookTGL.lidRefresh) {
+			if (self->dynabookTGL.lidWakeCall) thread_call_cancel(self->dynabookTGL.lidWakeCall);
 			readInputWakeCounts(self->dynabookTGL.lastTpWakes, self->dynabookTGL.lastKbdWakes);
 		}
 		return org(fb, 0);
@@ -318,22 +338,14 @@ uint64_t XE::wrapTGLFBPowerState(void *fb, uint32_t value) {
 
 	if (!self->dynabookTGL.edpWakeCycle) {
 		const uint64_t r = org(fb, 2);
-		if (self->dynabookTGL.lidRefresh && self->dynabookTGL.lidWakeCall) {
-			uint64_t deadline = 0;
-			clock_interval_to_deadline(50, kMillisecondScale, &deadline);
-			thread_call_enter_delayed(self->dynabookTGL.lidWakeCall, deadline);
-		}
+		scheduleLidWakeWorker(self);
 		return r;
 	}
 
 	const uint64_t native = org(fb, 2);
 	org(fb, 1);
 	const uint64_t cycled = org(fb, 2);
-	if (self->dynabookTGL.lidRefresh && self->dynabookTGL.lidWakeCall) {
-		uint64_t deadline = 0;
-		clock_interval_to_deadline(50, kMillisecondScale, &deadline);
-		thread_call_enter_delayed(self->dynabookTGL.lidWakeCall, deadline);
-	}
+	scheduleLidWakeWorker(self);
 	const uint32_t stateAfter = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x4284);
 	uint32_t record[4] {
 		++self->dynabookTGL.wakeCycleCount,

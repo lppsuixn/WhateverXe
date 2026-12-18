@@ -4049,7 +4049,13 @@ void XE::selectProfile(const XELP::Profile &profile) {
     }
 }
 
-void XE::deinit() {}
+void XE::deinit() {
+	if (dynabookTGL.lidWakeCall) {
+		thread_call_cancel_wait(dynabookTGL.lidWakeCall);
+		thread_call_free(dynabookTGL.lidWakeCall);
+		dynabookTGL.lidWakeCall = nullptr;
+	}
+}
 
 Display13OutputWiring XE::display13BoardWiring(IOService *provider) {
     auto property=provider->getProperty("xelp-hdmi-wiring");
