@@ -846,3 +846,24 @@ boundary. The existing Display13 PWM branch also makes no AUX calls and preserve
 the modeled sink. `profile_admission` and `framebuffer_common[_native]` separately
 protect Display12 backend selection and installation dispatch; their combination
 is not a full kernel startup replay.
+
+### Dynabook TGL wake, lid and SCDC guards
+
+`tgl_planned_lanes` checks the production planned-lane read at port offset
+`0x124` and accepts only the native 1/2/4 lane encodings. `tgl_lane_guard`
+replays the actual `wrapTGLPortTraining` rejection path: a zero or otherwise
+invalid planned lane count must return `kIOReturnNotReady` before native
+`linkTraining` can index its drive table; null ports and non-TGL routing keep
+the native path. These are CPU admission checks and do not claim an eDP wake or
+link-training hardware result.
+
+`dynabook_lid_policy` executes the production clamshell decision and verifies
+that input wake, a stuck closed clamshell property and a physically open lid
+are all required before the root-domain clamshell-open notification. The
+source check requires the worker to evaluate ACPI `_LID`; a genuinely closed
+lid must not be converted into a synthetic open event.
+
+`dynabook_scdc_request` compiles the production SCDC I2C helper against the
+native `IOI2CRequest` layout and checks the write/read direction fields, SCDC
+address/subaddress, one-byte buffer and result propagation. The USB-C/HDMI
+physical transfer still needs donor and hardware evidence.

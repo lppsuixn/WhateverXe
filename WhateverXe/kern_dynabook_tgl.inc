@@ -6,7 +6,38 @@
 //  -wex-hdmi-clock600, -wex-hdmi-scdc-write, -wex-cdclk-sanitize, -wex-blfix/-wex-blmin/-wex-blmax
 //
 
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
+#include <IOKit/acpi/IOACPITypes.h>
+#include <IOKit/i2c/IOI2CInterface.h>
+
 namespace {
+
+inline bool dynabookShouldRefreshClamshell(bool inputWoke, bool clamshellClosed, bool lidOpen) {
+	return inputWoke && clamshellClosed && lidOpen;
+}
+
+inline bool dynabookLidIsOpen() {
+	auto matching = IOService::serviceMatching("AppleACPILid");
+	if (!matching) return false;
+	auto services = IOService::getMatchingServices(matching);
+	matching->release();
+	if (!services) return false;
+	bool evaluated = false;
+	bool open = false;
+	while (auto object = services->getNextObject()) {
+		auto service = OSDynamicCast(IOService, object);
+		if (!service) continue;
+		auto device = OSDynamicCast(IOACPIPlatformDevice, service->getProvider());
+		UInt32 lid = 0;
+		if (device && device->evaluateInteger("_LID", &lid) == kIOReturnSuccess) {
+			open = lid != 0;
+			evaluated = true;
+			break;
+		}
+	}
+	services->release();
+	return evaluated && open;
+}
 
 inline void readInputWakeCounts(uint32_t &tpWakes, uint32_t &kbdWakes) {
 	tpWakes = 0;
@@ -41,9 +72,10 @@ void XE::dynabookLidWakeWorker(thread_call_param_t param0, thread_call_param_t) 
 
 	uint32_t tpNow = 0, kbdNow = 0;
 	readInputWakeCounts(tpNow, kbdNow);
-	const bool inputWoke = tpNow > self->dynabookTGL.lastTpWakes || kbdNow > self->dynabookTGL.lastKbdWakes;
-	self->dynabookTGL.lastTpWakes = tpNow;
-	self->dynabookTGL.lastKbdWakes = kbdNow;
+	const bool inputWoke = tpNow > __atomic_load_n(&self->dynabookTGL.lastTpWakes, __ATOMIC_ACQUIRE) ||
+		kbdNow > __atomic_load_n(&self->dynabookTGL.lastKbdWakes, __ATOMIC_ACQUIRE);
+	__atomic_store_n(&self->dynabookTGL.lastTpWakes, tpNow, __ATOMIC_RELEASE);
+	__atomic_store_n(&self->dynabookTGL.lastKbdWakes, kbdNow, __ATOMIC_RELEASE);
 
 	if (!inputWoke) return;
 	auto pmRoot = IOService::getPMRootDomain();
@@ -52,7 +84,8 @@ void XE::dynabookLidWakeWorker(thread_call_param_t param0, thread_call_param_t) 
 	const bool closed = (prop == kOSBooleanTrue);
 	if (prop) prop->release();
 
-	if (closed) {
+	if (!closed) return;
+	if (dynabookShouldRefreshClamshell(inputWoke, closed, dynabookLidIsOpen())) {
 		pmRoot->receivePowerNotification(kIOPMClamshellOpened);
 		if (auto root = IORegistryEntry::getRegistryRoot()) {
 			root->setProperty("DynabookLidRefreshCount", ++self->dynabookTGL.lidRefreshCount, 32);
@@ -87,6 +120,7 @@ void XE::installDynabookDisplayFixes(KernelPatcher &patcher, size_t index, mach_
 			0xb9, 0x00, 0x46, 0xc3, 0x23, 0x4c, 0x8d, 0xab, 0x68, 0x43, 0x00, 0x00, 0x48, 0x89,
 			0x8b, 0x68, 0x43, 0x00, 0x00
 		};
+		bool applied = false;
 		auto onlineFn = patcher.solveSymbol<mach_vm_address_t>(
 			index, "__ZN21AppleIntelFramebuffer13getOnlineInfoEP21AppleIntelDisplayPathPhS2_", address, size);
 		patcher.clearError();
@@ -96,12 +130,14 @@ void XE::installDynabookDisplayFixes(KernelPatcher &patcher, size_t index, mach_
 			if (!memcmp(ptrA, findA, sizeof(findA)) && !memcmp(ptrB, findB, sizeof(findB))) {
 				dynabookPatchBytes(ptrA, repA, sizeof(repA));
 				dynabookPatchBytes(ptrB, repB, sizeof(repB));
+				applied = true;
 			} else {
 				DBGLOG("igfx", "Dynabook HDMI clock limit remains unqualified");
 			}
 		} else {
 			DBGLOG("igfx", "Dynabook HDMI clock limit remains unqualified");
 		}
+		IORegistryEntry::getRegistryRoot()->setProperty("DynabookHDMIClock600Ready", applied);
 	}
 
 	// 2. -wex-hdmi-scdc-write
@@ -199,19 +235,25 @@ uint32_t XE::tglBacklightWrite(void *access, unsigned long reg, uint32_t value) 
 	auto ctlAccess = *reinterpret_cast<void **>(static_cast<uint8_t *>(self->tglObservationController) + 0xC40);
 	if (access != ctlAccess) return value;
 
-	if (self->dynabookTGL.cachedPeriod == 0) {
+	uint32_t cachedPeriod = __atomic_load_n(&self->dynabookTGL.cachedPeriod, __ATOMIC_RELAXED);
+	if (cachedPeriod == 0) {
 		uint32_t period = FunctionCast(wrapTGLRegisterRead, self->orgTGLRegisterRead)(access, 0xC8254);
-		if (period != 0xFFFFFFFFU) self->dynabookTGL.cachedPeriod = period;
+		if (period != 0xFFFFFFFFU) {
+			__atomic_store_n(&self->dynabookTGL.cachedPeriod, period, __ATOMIC_RELAXED);
+			cachedPeriod = period;
+		}
 	}
 
 	if (reg == 0xC8254) {
-		if (value != 0) self->dynabookTGL.driverMax = value;
-		return self->dynabookTGL.cachedPeriod != 0 ? self->dynabookTGL.cachedPeriod : value;
+		if (value != 0) __atomic_store_n(&self->dynabookTGL.driverMax, value, __ATOMIC_RELAXED);
+		return cachedPeriod != 0 ? cachedPeriod : value;
 	}
 
 	if (reg == 0xC8258) {
-		uint32_t maxIn = self->dynabookTGL.driverMax ? self->dynabookTGL.driverMax : self->dynabookTGL.blMax;
-		uint32_t period = self->dynabookTGL.cachedPeriod;
+		if (value == 0) return 0;
+		uint32_t driverMax = __atomic_load_n(&self->dynabookTGL.driverMax, __ATOMIC_RELAXED);
+		uint32_t maxIn = driverMax ? driverMax : self->dynabookTGL.blMax;
+		uint32_t period = cachedPeriod;
 		if (period != 0 && maxIn != 0 && maxIn != period) {
 			uint32_t minOut = (self->dynabookTGL.blMin < period) ? self->dynabookTGL.blMin : 0;
 			uint64_t scaled = (static_cast<uint64_t>(period - minOut) * value) / maxIn + minOut;
@@ -222,23 +264,23 @@ uint32_t XE::tglBacklightWrite(void *access, unsigned long reg, uint32_t value) 
 }
 
 uint32_t XE::tglSCDCTransfer(void *controller, uint32_t bus, uint8_t &val, bool write) {
-	uint8_t req[0x78] {};
-	*reinterpret_cast<uint32_t *>(req + 0x20) = 2; // subaddress mode
-	*reinterpret_cast<uint32_t *>(req + 0x28) = 1; // 1 byte
+	IOI2CRequest request {};
+	request.commFlags = kIOI2CUseSubAddressCommFlag;
 	if (write) {
-		*reinterpret_cast<uint32_t *>(req + 0x00) = 1;    // kIOI2CSimpleTransactionType
-		*reinterpret_cast<uint32_t *>(req + 0x08) = 0xA8; // SCDC slave address
-		req[0x10] = 0x20;                                 // SCDC TMDS_CONFIG
-		*reinterpret_cast<uint8_t **>(req + 0x44) = &val;
+		request.sendTransactionType = kIOI2CSimpleTransactionType;
+		request.sendAddress = 0xA8;
+		request.sendSubAddress = 0x20;
+		request.sendBuffer = reinterpret_cast<vm_address_t>(&val);
+		request.sendBytes = 1;
 	} else {
-		*reinterpret_cast<uint32_t *>(req + 0x04) = 1;
-		*reinterpret_cast<uint32_t *>(req + 0x0C) = 0xA8;
-		req[0x11] = 0x20;
-		*reinterpret_cast<uint32_t *>(req + 0x38) = 1;
-		*reinterpret_cast<uint8_t **>(req + 0x4C) = &val;
+		request.replyTransactionType = kIOI2CSimpleTransactionType;
+		request.replyAddress = 0xA8;
+		request.replySubAddress = 0x20;
+		request.replyBuffer = reinterpret_cast<vm_address_t>(&val);
+		request.replyBytes = 1;
 	}
-	uint32_t err = FunctionCast(wrapTGLGMBus, callbackXE->orgTGLGMBus)(controller, bus, 0, req);
-	if (err == 0) err = *reinterpret_cast<uint32_t *>(req + 0x1C);
+	uint32_t err = FunctionCast(wrapTGLGMBus, callbackXE->orgTGLGMBus)(controller, bus, 0, &request);
+	if (err == 0) err = request.result;
 	return err;
 }
 
@@ -321,7 +363,10 @@ uint64_t XE::wrapTGLFBPowerState(void *fb, uint32_t value) {
 		self->dynabookTGL.wakeCycleArmed = true;
 		if (self->dynabookTGL.lidRefresh) {
 			if (self->dynabookTGL.lidWakeCall) thread_call_cancel(self->dynabookTGL.lidWakeCall);
-			readInputWakeCounts(self->dynabookTGL.lastTpWakes, self->dynabookTGL.lastKbdWakes);
+			uint32_t tpWakes = 0, kbdWakes = 0;
+			readInputWakeCounts(tpWakes, kbdWakes);
+			__atomic_store_n(&self->dynabookTGL.lastTpWakes, tpWakes, __ATOMIC_RELEASE);
+			__atomic_store_n(&self->dynabookTGL.lastKbdWakes, kbdWakes, __ATOMIC_RELEASE);
 		}
 		return org(fb, 0);
 	}
@@ -339,12 +384,15 @@ uint64_t XE::wrapTGLFBPowerState(void *fb, uint32_t value) {
 	}
 
 	const uint64_t native = org(fb, 2);
-	scheduleLidWakeWorker(self);
 	const uint32_t stateAfterNative = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x4284);
-	if (native == 0 && stateAfterNative == 2) return native;
+	if (native == 0 && stateAfterNative == 2) {
+		scheduleLidWakeWorker(self);
+		return native;
+	}
 
 	org(fb, 1);
 	const uint64_t cycled = org(fb, 2);
+	scheduleLidWakeWorker(self);
 	const uint32_t stateAfter = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x4284);
 	uint32_t record[4] {
 		++self->dynabookTGL.wakeCycleCount,

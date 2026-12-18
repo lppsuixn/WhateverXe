@@ -31,6 +31,13 @@ constexpr uint32_t plannedRateCode = 0x128;
 
 inline bool validLanes(unsigned lanes) { return lanes == 1 || lanes == 2 || lanes == 4; }
 
+inline bool readPlannedLanes(const void *port, uint32_t &lanes) {
+    lanes = 0;
+    if (!port) return false;
+    lanes = *reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(port) + NativePort::plannedLanes);
+    return true;
+}
+
 struct Capabilities {
     uint8_t revision {}, maxLinkRate {}, maxLanes {}, extended {};
     bool read {};
