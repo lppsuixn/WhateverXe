@@ -6,9 +6,50 @@
 //  -wex-hdmi-clock600, -wex-hdmi-scdc-write, -wex-cdclk-sanitize, -wex-blfix/-wex-blmin/-wex-blmax
 //
 
-#include <IOKit/acpi/IOACPITypes.h>
-
 namespace {
+
+inline void readInputWakeCounts(uint32_t &tpWakes, uint32_t &kbdWakes) {
+	tpWakes = 0;
+	kbdWakes = 0;
+	auto root = IORegistryEntry::getRegistryRoot();
+	if (!root) return;
+	auto obj = root->copyProperty("DeepIdleInputWake");
+	if (!obj) return;
+	if (auto dict = OSDynamicCast(OSDictionary, obj)) {
+		if (auto tp = OSDynamicCast(OSNumber, dict->getObject("TpUserWakes"))) {
+			tpWakes = tp->unsigned32BitValue();
+		}
+		if (auto kbd = OSDynamicCast(OSNumber, dict->getObject("KbdUserWakes"))) {
+			kbdWakes = kbd->unsigned32BitValue();
+		}
+	}
+	obj->release();
+}
+
+void dynabookLidWakeWorker(thread_call_param_t param0, thread_call_param_t) {
+	auto self = static_cast<XE *>(param0);
+	if (!self || !self->dynabookTGL.lidRefresh) return;
+
+	uint32_t tpNow = 0, kbdNow = 0;
+	readInputWakeCounts(tpNow, kbdNow);
+	const bool inputWoke = tpNow > self->dynabookTGL.lastTpWakes || kbdNow > self->dynabookTGL.lastKbdWakes;
+	self->dynabookTGL.lastTpWakes = tpNow;
+	self->dynabookTGL.lastKbdWakes = kbdNow;
+
+	if (!inputWoke) return;
+	auto pmRoot = IOService::getPMRootDomain();
+	if (!pmRoot) return;
+	auto prop = pmRoot->copyProperty("AppleClamshellState");
+	const bool closed = (prop == kOSBooleanTrue);
+	if (prop) prop->release();
+
+	if (closed) {
+		pmRoot->receivePowerNotification(1U << 10); // kIOPMClamshellOpened
+		IORegistryEntry::getRegistryRoot()->setProperty(
+			"DynabookLidRefreshCount",
+			++self->dynabookTGL.lidRefreshCount, 32);
+	}
+}
 
 inline void dynabookPatchBytes(void *dst, const void *src, size_t len) {
 	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) == KERN_SUCCESS) {
@@ -101,7 +142,11 @@ void XE::installDynabookDisplayFixes(KernelPatcher &patcher, size_t index, mach_
 			IORegistryEntry::getRegistryRoot()->setProperty("DynabookEDPWakeCycleReady", dynabookTGL.edpWakeCycle);
 		}
 		if (wantLidRefresh) {
-			IORegistryEntry::getRegistryRoot()->setProperty("DynabookLidRefreshReady", dynabookTGL.lidRefresh);
+			if (!dynabookTGL.lidWakeCall) {
+				dynabookTGL.lidWakeCall = thread_call_allocate_with_options(
+					dynabookLidWakeWorker, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+			}
+			IORegistryEntry::getRegistryRoot()->setProperty("DynabookLidRefreshReady", dynabookTGL.lidRefresh && dynabookTGL.lidWakeCall != nullptr);
 		}
 		patcher.clearError();
 	}
@@ -259,6 +304,9 @@ uint64_t XE::wrapTGLFBPowerState(void *fb, uint32_t value) {
 
 	if (value == 0) {
 		self->dynabookTGL.wakeCycleArmed = true;
+		if (self->dynabookTGL.lidRefresh) {
+			readInputWakeCounts(self->dynabookTGL.lastTpWakes, self->dynabookTGL.lastKbdWakes);
+		}
 		return org(fb, 0);
 	}
 	if (value != 2 || !self->dynabookTGL.wakeCycleArmed) return org(fb, value);
@@ -268,40 +316,24 @@ uint64_t XE::wrapTGLFBPowerState(void *fb, uint32_t value) {
 
 	self->dynabookTGL.wakeCycleArmed = false;
 
-	if (self->dynabookTGL.lidRefresh) {
-		if (!self->dynabookTGL.lidService) {
-			if (auto dict = IOService::serviceMatching("AppleACPILid")) {
-				if (auto iter = IOService::getMatchingServices(dict)) {
-					if (auto obj = iter->getNextObject()) {
-						if (auto svc = OSDynamicCast(IOService, obj)) {
-							svc->retain();
-							self->dynabookTGL.lidService = svc;
-						}
-					}
-					iter->release();
-				}
-				dict->release();
-			}
-		}
-		if (self->dynabookTGL.lidService) {
-			auto provider = self->dynabookTGL.lidService->getProvider();
-			self->dynabookTGL.lidService->message(
-				kIOACPIMessageDeviceNotification,
-				provider,
-				reinterpret_cast<void *>(static_cast<uintptr_t>(0x80)));
-			IORegistryEntry::getRegistryRoot()->setProperty(
-				"DynabookLidRefreshCount",
-				++self->dynabookTGL.lidRefreshCount, 32);
-		}
-	}
-
 	if (!self->dynabookTGL.edpWakeCycle) {
-		return org(fb, 2);
+		const uint64_t r = org(fb, 2);
+		if (self->dynabookTGL.lidRefresh && self->dynabookTGL.lidWakeCall) {
+			uint64_t deadline = 0;
+			clock_interval_to_deadline(50, kMillisecondScale, &deadline);
+			thread_call_enter_delayed(self->dynabookTGL.lidWakeCall, deadline);
+		}
+		return r;
 	}
 
 	const uint64_t native = org(fb, 2);
 	org(fb, 1);
 	const uint64_t cycled = org(fb, 2);
+	if (self->dynabookTGL.lidRefresh && self->dynabookTGL.lidWakeCall) {
+		uint64_t deadline = 0;
+		clock_interval_to_deadline(50, kMillisecondScale, &deadline);
+		thread_call_enter_delayed(self->dynabookTGL.lidWakeCall, deadline);
+	}
 	const uint32_t stateAfter = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x4284);
 	uint32_t record[4] {
 		++self->dynabookTGL.wakeCycleCount,

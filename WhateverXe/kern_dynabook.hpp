@@ -9,9 +9,11 @@
 #define kern_dynabook_hpp
 
 #include <IOKit/IOService.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <Headers/kern_patcher.hpp>
 #include <Headers/kern_mach.hpp>
 #include <Headers/kern_util.hpp>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 
 namespace DynabookTGL {
@@ -31,7 +33,9 @@ struct State {
 	bool wakeCycleArmed {false};
 	uint32_t wakeCycleCount {0};
 	uint32_t lidRefreshCount {0};
-	IOService *lidService {};
+	uint32_t lastTpWakes {0};
+	uint32_t lastKbdWakes {0};
+	thread_call_t lidWakeCall {nullptr};
 	mach_vm_address_t orgFBPowerState {};
 
 	mach_vm_address_t orgDisableCDClock {};
