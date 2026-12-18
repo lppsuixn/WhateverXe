@@ -339,9 +339,12 @@ uint64_t XE::wrapTGLFBPowerState(void *fb, uint32_t value) {
 	}
 
 	const uint64_t native = org(fb, 2);
+	scheduleLidWakeWorker(self);
+	const uint32_t stateAfterNative = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x4284);
+	if (native == 0 && stateAfterNative == 2) return native;
+
 	org(fb, 1);
 	const uint64_t cycled = org(fb, 2);
-	scheduleLidWakeWorker(self);
 	const uint32_t stateAfter = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x4284);
 	uint32_t record[4] {
 		++self->dynabookTGL.wakeCycleCount,
