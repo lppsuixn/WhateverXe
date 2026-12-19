@@ -20681,6 +20681,17 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 		}
 	}
  tglAUXRecord(port,10,false,0,0,0);
+	// Native linkTraining indexes fLinkTrainingDriveTable by (plannedLanes - 1).
+	// A failed setupOptimalLaneCount can leave plannedLanes zero; reject the
+	// call before native code performs the out-of-range table read.
+	if (port && callbackXE->tglActive) {
+		uint32_t lanes = 0;
+		if (!EDPTrainingRate::readPlannedLanes(port,lanes) || !EDPTrainingRate::validLanes(lanes)) {
+			SYSLOG("igfx", "TGL330 invalid planned lanes %u, refusing link training", lanes);
+			tglAUXRecord(port,10,true,uint32_t(kIOReturnNotReady),0,0);
+			return uint32_t(kIOReturnNotReady);
+		}
+	}
 	SYSLOG("igfx", "TGL330 port-training enter");
 	auto caller = __builtin_return_address(0);
 	tglObservePath(port, nullptr, 0, false, 0, request != nullptr, caller);
