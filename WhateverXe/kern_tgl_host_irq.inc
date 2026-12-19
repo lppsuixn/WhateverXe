@@ -204,10 +204,21 @@ static bool installXELPVideoIRQ(KernelPatcher &patcher, size_t index,
 }
 }
 
+// Kept out of installTGLHostObservation so that frame stays within the kernel
+// stack budget (tools/check_boot_stack.py): IGInterruptBridge::
+// disableInterrupts entry bytes for the optional S0 sleep hook.
+static __attribute__((noinline)) bool tglS0IRQEntryMatches(mach_vm_address_t address,size_t size) {
+    static const uint8_t entry[] {0x55,0x48,0x89,0xE5,0x53,0x50,0x48,0x89,0xFB};
+    return size>=0x4A778+sizeof(entry) &&
+        !memcmp(reinterpret_cast<void *>(address+0x4A778),entry,sizeof(entry));
+}
+
 void XE::wrapTGLHostIRQClassEnable(void *bridge) {
  auto owner=*reinterpret_cast<void **>(static_cast<uint8_t *>(bridge)+0x10);
  auto r=owner && owner==tglHost.owner ? tglFBIRQBegin(5,callbackXE->tglObservationController,
   reinterpret_cast<uintptr_t>(bridge),reinterpret_cast<uintptr_t>(__builtin_return_address(0))) : nullptr;
+ tglS0Mark(owner,TGLS0Evidence::IRQEnableEnter);
+ tglS0InvalidateIRQCandidate(bridge);
  xelpIRQStop(bridge); // Join the previous epoch before native resets its latch/masks.
  if(!xelpIRQBind(bridge)) {
   IORegistryEntry::getRegistryRoot()->setProperty("XELPVideoIRQReady",false);
@@ -215,16 +226,26 @@ void XE::wrapTGLHostIRQClassEnable(void *bridge) {
  }
  FunctionCast(wrapTGLHostIRQClassEnable,callbackXE->orgTGLHostIRQClassEnable)(bridge);
  xelpIRQStart(bridge);
+ tglS0Mark(owner,TGLS0Evidence::IRQEnableExit);
  IORegistryEntry::getRegistryRoot()->setProperty("XELPVideoIRQReady",xelpIRQInstalled);
  tglFBIRQEnd(r,0);
 }
+namespace {
+static void tglS0CaptureIRQDisable(void *bridge);
+}
+
 void XE::wrapTGLHostIRQClassDisable(void *bridge) {
  auto owner=*reinterpret_cast<void **>(static_cast<uint8_t *>(bridge)+0x10);
  auto r=owner && owner==tglHost.owner ? tglFBIRQBegin(6,callbackXE->tglObservationController,
   reinterpret_cast<uintptr_t>(bridge),reinterpret_cast<uintptr_t>(__builtin_return_address(0))) : nullptr;
+ tglS0Mark(owner,TGLS0Evidence::IRQDisableEnter);
  xelpIRQStop(bridge);
  IORegistryEntry::getRegistryRoot()->setProperty("XELPVideoIRQReady",false);
+ // Share this native route with the optional S0 snapshot, after joining
+ // the video retry owner and before native IRQ shutdown.
+ tglS0CaptureIRQDisable(bridge);
  FunctionCast(wrapTGLHostIRQClassDisable,callbackXE->orgTGLHostIRQClassDisable)(bridge);
+ tglS0Mark(owner,TGLS0Evidence::IRQDisableExit);
  tglFBIRQEnd(r,0);
 }
 
@@ -263,6 +284,8 @@ bool XE::installTGLHostObservation(KernelPatcher &patcher,size_t index,mach_vm_a
     const uint8_t loadBlock[] {0x48,0x8B,0x7B,0x10,0x48,0x8B,0x4B,0x28,0x48,0x8B,0x87,0x40,0x12,0x00,0x00,0x31,0xD2,0x8D,0x34,0xD5,0x00,0x00,0x00,0x00,0x03,0x71,0x19,0x8B,0x5C,0xD5,0xC0,0x89,0x1C,0x30,0x8B,0x5C,0xD5,0xC4,0x89,0x5C,0x30,0x04,0x48,0x85,0xD2,0xBA,0x01,0x00,0x00,0x00,0x74,0xDD,0x8B,0x49,0x1D,0xC7,0x04,0x08,0x01,0x00,0x00,0x00,0xF6,0x87,0x72,0x0F,0x00,0x00,0x20};
     auto loadSite=reinterpret_cast<uint8_t *>(address+0x3AA02);
     hostOK=hostOK && size>0x3AA47 && !memcmp(loadSite,loadBlock,sizeof(loadBlock));
+    // Check the optional S0 ABI before the host route rewrites the IRQ entry.
+    const bool s0IRQEntryQualified=hostOK && tglS0IRQEntryMatches(address,size);
     if (hostOK) hostOK=patcher.routeMultiple(index,host,arrsize(host),address,size);
     // The class lifecycle routes must be in place before taking bank 1.
     if (hostOK) hostOK=installXELPVideoIRQ(patcher,index,address,size);
@@ -282,6 +305,8 @@ bool XE::installTGLHostObservation(KernelPatcher &patcher,size_t index,mach_vm_a
     IORegistryEntry::getRegistryRoot()->setProperty("TGLHostObservationRouted",hostOK);
     patcher.clearError();
     if (hostOK)
-        hostOK=installTGLCSB12(patcher,index,address,size);
+        hostOK=installTGLCSB12(patcher,index,address,size,s0IRQEntryQualified);
+    if(hostOK && checkKernelArgument("-wex-tgl-s0-csb-resync"))
+        tglS0InstallEvidence(patcher,index,address,size);
     return hostOK;
 }
