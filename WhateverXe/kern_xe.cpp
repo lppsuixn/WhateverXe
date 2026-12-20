@@ -648,8 +648,96 @@ static bool tglNoPOSHSerialize(void *,void *,OSSerialize *serializer) {
  auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
-// Exact donor sites the no-POSH contract depends on. Read-only qualification;
-// the only code change is the existing restoreFromSafeImage route.
+// processGPUReset is void. On this donor the synchronous FIFO -> reset ->
+// scheduler -> streamer call chain otherwise reports success even if beginReset
+// failed. Associate the failure with the calling recovery, not a global last
+// error or a guessed channel from the active execlist element.
+namespace {
+struct NoPOSHResetSlot { uintptr_t thread; bool failed; };
+NoPOSHResetSlot noPOSHResets[64] {}; // one per possible concurrent stamp
+bool tglCheckedRCSReset(TGLRecovery::Reset reset,void *ring,void *context) {
+ if(TGLRecovery::field<uint8_t>(ring,0x40)!=0)return reset(ring,context);
+ const auto thread=reinterpret_cast<uintptr_t>(current_thread());
+ for(auto &slot:noPOSHResets) {
+  uintptr_t empty=0;
+  if(!__atomic_compare_exchange_n(&slot.thread,&empty,thread,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))continue;
+  slot.failed=false;
+  const bool ok=reset(ring,context) && !slot.failed;
+  __atomic_store_n(&slot.thread,uintptr_t(0),__ATOMIC_RELEASE);
+  return ok;
+ }
+ // Do not enter a reset whose replay status we cannot account for.
+ return false;
+}
+}
+extern "C" {
+uintptr_t tglNoPOSHBeginReset {},tglNoPOSHResetExit {};
+__attribute__((used,noinline)) bool tglNoPOSHBegin(void *context) {
+ const bool guarded=__atomic_load_n(&tglNoPOSHEnabled,__ATOMIC_ACQUIRE) &&
+  static_cast<uint8_t *>(context)[TGLNoPOSH::EngineOffset]==0;
+ const bool ok=reinterpret_cast<bool (*)(void *)>(tglNoPOSHBeginReset)(context);
+ if(ok || !guarded)return true;
+ const auto thread=reinterpret_cast<uintptr_t>(current_thread());
+ for(auto &slot:noPOSHResets)
+  if(__atomic_load_n(&slot.thread,__ATOMIC_ACQUIRE)==thread)slot.failed=true;
+ return false;
+}
+// Replace only the call. Keep the donor's frame and callee-saved registers.
+// On failure discard this call's return PC and take the existing empty-port
+// epilogue, before resetRing, stamp rewriting, refcount changes or SQ/LOAD.
+__attribute__((naked,used)) void tglNoPOSHBeginBridge() {
+ asm volatile(
+  "subq $8,%rsp\n"
+  "callq _tglNoPOSHBegin\n"
+  "addq $8,%rsp\n"
+  "testb %al,%al\n"
+  "jz 1f\n"
+  "retq\n"
+  "1: addq $8,%rsp\n"
+  "jmpq *_tglNoPOSHResetExit(%rip)\n");
+}
+}
+static bool tglInstallNoPOSHReset(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ constexpr size_t site=0x3A422,exit=0x3A52B;
+ // installTGLCSB12 already verified the 14-byte stack frame before
+ // routing it. Check the remaining path from its reset-index store to
+ // the call, including the existing empty-port branch to our exit.
+ static const uint8_t argument[]={
+  0x48,0x8b,0x4f,0x68,0x89,0x81,0xbc,0,0,0,0x8b,0x47,0x50,0x48,0xc1,0xe0,
+  4,0x48,0x8b,0x5c,7,0x30,0x48,0x85,0xdb,0x0f,0x84,0x5d,1,0,0,0x49,
+  0x89,0xfe,0x4c,0x8b,0x2b,0x49,0x8b,0x8d,0xb8,0,0,0,0x4c,0x8b,0xb9,0x30,
+  1,0,0,0x48,0x8b,0x4f,0x10,0x48,0x8b,0x57,0x20,0x49,0x63,0x77,0x38,0x4c,
+  0x8b,0xa4,0xf2,0xa0,0x0a,0,0,0x48,0x8b,0x57,0x28,0x8b,0x52,0x25,0x48,0x8b,
+  0x89,0x40,0x12,0,0,0x8b,0x0c,0x11,0xc7,0x43,0x0c,0,0,0,0,0x48,
+  0x8b,0x44,7,0x38,0x48,0x85,0xc0,0x74,7,0xc7,0x40,0x0c,0,0,0,0,
+  0x4c,0x89,0xef};
+ static_assert(sizeof(argument)==site-0x3A3AF,"reset frame prefix");
+ const uint8_t test[]={0x84,0xc0,0x74,0x73};
+ const uint8_t failed[]={0x31,0xc0,0xeb,0xe3};
+ const uint8_t epilogue[]={0x48,0x83,0xC4,8,0x5B,0x41,0x5C,0x41,0x5D,0x41,0x5E,0x41,0x5F,0x5D,0xC3};
+ const uint8_t continuation[]={0x4C,0x89,0xFF,0xE8};
+ if(size<0x7C999)return false;
+ auto call=reinterpret_cast<uint8_t *>(address+site);
+ auto begin=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN17IGHardwareContext10beginResetEv",address,size);
+ const auto process=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN26IGHardwareCommandStreamer515processGPUResetEv",address,size);
+ patcher.clearError();
+ int32_t old;memcpy(&old,call+1,4);
+ const int64_t delta=reinterpret_cast<int64_t>(tglNoPOSHBeginBridge)-static_cast<int64_t>(address+site+5);
+ if(process!=address+0x3A396 || begin!=address+0x7C8EC || call[0]!=0xE8 ||
+    static_cast<int64_t>(address+site+5)+old!=static_cast<int64_t>(begin) ||
+    memcmp(reinterpret_cast<void *>(address+0x7C91E),test,sizeof(test)) ||
+    memcmp(reinterpret_cast<void *>(address+0x7C995),failed,sizeof(failed)) ||
+    memcmp(call-sizeof(argument),argument,sizeof(argument)) || memcmp(call+5,continuation,sizeof(continuation)) ||
+    memcmp(reinterpret_cast<void *>(address+exit),epilogue,sizeof(epilogue)) ||
+    delta<INT32_MIN || delta>INT32_MAX)return false;
+ tglNoPOSHBeginReset=begin;tglNoPOSHResetExit=address+exit;
+ const int32_t rel=static_cast<int32_t>(delta);
+ uint8_t bytes[5]={0xE8};memcpy(bytes+1,&rel,4);
+ patcher.routeBlock(address+site,bytes,sizeof(bytes));
+ const bool ok=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(call,bytes,sizeof(bytes));
+ patcher.clearError();return ok;
+}
+// Check the safe-image layout before committing the optional RCS replay guard.
 static __attribute__((noinline)) bool tglQualifyNoPOSH(mach_vm_address_t address,size_t size) {
  static const uint8_t allocate[] {0x41,0xF6,0x45,0x6E,0x10,0x74,0x2C};               // 0x7BB13 POCS allocation
  static const uint8_t clone[] {0x41,0xF6,0x45,0x6E,0x10,0x0F,0x85,0xE7,0x00,0x00,0x00,  // 0x7C15E clone branch
@@ -13855,16 +13943,6 @@ bool XE::finishTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_addr
 			}
 			patcher.clearError();
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLCPSColorPipeReady",cpsOK);
-			// -wex-tgl-no-posh rides on the restoreFromSafeImage route above. Tiger
-			// Lake only: ADL-N/ADL-P/RPL already select the no-POCS factory profile.
-			if(checkKernelArgument("-wex-tgl-no-posh")) {
-				const bool noPOSH=cpsOK && !adlnDetected && tglQualifyNoPOSH(address,size);
-				__atomic_store_n(&tglNoPOSHEnabled,noPOSH,__ATOMIC_RELEASE);
-				IORegistryEntry::getRegistryRoot()->setProperty("TGLNoPOSHReady",noPOSH);
-				if(auto live=OSSerializer::forTarget(nullptr,tglNoPOSHSerialize)) {
-					IORegistryEntry::getRegistryRoot()->setProperty("TGLNoPOSHLive",live);live->release();
-				}
-			}
 			// Linux Gen12 Wa_18022495364: an INDIRECT_CTX cache invalidation,
 			// distinct from ring PIPE_CONTROL. Keep the per-context batch intact.
 			bool contextCacheOK=!contextCacheRequested;
@@ -14107,6 +14185,18 @@ bool XE::finishTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_addr
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassRequested",recoveryRequested);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassReady",recoveryRequested && recoveryOK);
+			// Only the host scheduler uses this recovery contract. Preserve
+			// firmware scheduling without installing the host replay bridge.
+			if(checkKernelArgument("-wex-tgl-no-posh")) {
+				const bool noPOSH=cpsOK && !adlnDetected && tglQualifyNoPOSH(address,size) &&
+					(!recoveryRequested || (recoveryOK && tglInstallNoPOSHReset(patcher,index,address,size)));
+				if(noPOSH && recoveryRequested)tglRecoveryStamp.checkedReset=tglCheckedRCSReset;
+				__atomic_store_n(&tglNoPOSHEnabled,noPOSH,__ATOMIC_RELEASE);
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLNoPOSHReady",noPOSH);
+				if(auto live=OSSerializer::forTarget(nullptr,tglNoPOSHSerialize)) {
+					IORegistryEntry::getRegistryRoot()->setProperty("TGLNoPOSHLive",live);live->release();
+				}
+			}
 			// -wex-tgl-gpurec: Tiger Lake host scheduler only, after installTGLCSB12
 			// (its 0x3A3A4 head value is part of the check).
 			{

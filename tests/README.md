@@ -443,6 +443,17 @@ writes, state and command invalidation, surrounding bytes and outer emitters.
 Vary scheduler, OS, physical and overridden identity, revision and donor stores.
 This checks CPU emission, not live patch installation or GPU progress.
 
+`tgl_cps_color_pipe_native` also covers the no-POSH host reset path.
+The pinned streamer at 0x3A396 normally ignores a false beginReset result.
+Replay its original entry and the production call-site guard, beginReset,
+safe-image restore and FIFO accounting in CPU memory. With no-POSH enabled,
+a refused RCS restore must skip resetRing and the remaining replay, record
+one failure and resume the scheduler once. Check a valid retry, non-render
+dispatch, disabled behavior and rejection of changed call, frame and exit
+instructions. The fixture models symbol lookup, code writes, thread identity,
+ring control, page tables and scheduler leaves. It stops at the first ring
+rebuild and does not execute GPU work or establish desktop recovery.
+
 `tgl_recovery` runs the production wrapper and helper against ABI-matched
 reset, scheduler, event-machine, submit and wait callees. The exact TGL donor's
 successful non-render branch provides the increment/submit/one-second wait

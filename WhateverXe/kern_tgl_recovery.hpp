@@ -11,7 +11,9 @@ template<typename T> inline T &field(void *p, unsigned offset) {
 
 using SubmitStamp=void (*)(void *);
 using WaitStamp=bool (*)(void *,uint32_t *,uint32_t,uint32_t);
-struct StampOps { SubmitStamp submit; WaitStamp wait; };
+using Reset=bool (*)(void *,void *);
+using CheckedReset=bool (*)(Reset,void *,void *);
+struct StampOps { SubmitStamp submit; WaitStamp wait; CheckedReset checkedReset {}; };
 enum class StampStatus : uint8_t { NotRun, Complete, TimedOut };
 
 struct Result {
@@ -34,8 +36,8 @@ inline Result resetAndResume(void *channel,const StampOps &stamp) {
 	Result result {reinterpret_cast<uintptr_t>(ring),reinterpret_cast<uintptr_t>(context),
 		reinterpret_cast<uintptr_t>(affected),affected ? field<uint32_t>(affected,0x20) : 0,
 		affected ? field<uint32_t>(affected,0x17C) : 0,0,false,0,StampStatus::NotRun,0,0};
-	using Reset=bool (*)(void *,void *);
-	result.resetOK=field<Reset>(field<void *>(ring,0),0x168)(ring,context);
+	const auto reset=field<Reset>(field<void *>(ring,0),0x168);
+	result.resetOK=stamp.checkedReset ? stamp.checkedReset(reset,ring,context) : reset(ring,context);
 	result.engine=field<uint8_t>(ring,0x40); // Donor's Blit ring type is 2.
 	if (affected) {
 		if (!result.resetOK) ++field<uint32_t>(affected,0x17C);

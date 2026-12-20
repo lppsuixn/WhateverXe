@@ -4,7 +4,10 @@ from pathlib import Path
 import hashlib,re,subprocess,sys,tempfile,struct
 s=(Path(__file__).resolve().parents[1]/'WhateverXe/kern_xe.cpp').read_text()
 d=Path(sys.argv[1]).read_bytes()
-assert hashlib.sha256(d).hexdigest()=='bd1a21f5e622aadabdab6441f6b5c38ed73fa3053c783fdf0fb7e4b309f273d0'
+assert hashlib.sha256(d).hexdigest() in {
+ 'bd1a21f5e622aadabdab6441f6b5c38ed73fa3053c783fdf0fb7e4b309f273d0',
+ '6c8ab6cce50b9529679ee4fdf5b1c37d091677d945076f41cb4b7f8196c51449',
+}
 for name,at in [('cpsAllocHead',0x10924),('cpsCPUHead',0x10b60),('cpsGPUHead',0x13e7c),('cpsPointer',0x7c208),('cpsRelease',0x26683),('cpsRestoreHead',0x7c392),('cpsRestoreCall',0x7c129),('contextCacheHead',0x7b9d4)]:
  vals=re.search(r'const uint8_t '+name+r'\[\] \{([^}]+)',s)[1]
  b=bytes(int(v.strip(),0) for v in vals.split(','));assert b==d[at:at+len(b)],name
@@ -14,6 +17,7 @@ assert s.index('const uint8_t cpsAllocHead') < s.index('KernelPatcher::RouteRequ
 assert 'cpsOK=cpsOK && hostOK && gucOK;' in s
 helper=s[s.index('uintptr_t tglCPSAllocate'):s.index('bool tglCPSSerialize')]
 helper+=s[s.index('static bool tglContextCacheInit(void'):s.index('// r150:')]
+helper+=s[s.index('// processGPUReset is void.'):s.index('static bool tglInstallGpuRec(')]
 code=r"""#include "kern_tgl_context_cache.hpp"
 #include "kern_tgl_noposh.hpp"
 #include <stdint.h>
@@ -27,6 +31,21 @@ code=r"""#include "kern_tgl_context_cache.hpp"
 static unsigned released=0;
 struct OSObject {void release(){++released;}};
 #define FunctionCast(fn,addr) reinterpret_cast<decltype(&fn)>(addr)
+#include "kern_tgl_recovery.hpp"
+#include <climits>
+using mach_vm_address_t=uintptr_t;
+static uintptr_t current_thread(){return 1;}
+struct KernelPatcher {
+ enum class Error { NoError };
+ template<class T> T solveSymbol(size_t,const char *name,uintptr_t base,size_t) {
+  if(!strcmp(name,"__ZN17IGHardwareContext10beginResetEv"))return base+0x7c8ec;
+  if(!strcmp(name,"__ZN26IGHardwareCommandStreamer515processGPUResetEv"))return base+0x3a396;
+  return 0;
+ }
+ void clearError(){}
+ Error getError(){return Error::NoError;}
+ void routeBlock(uintptr_t a,const uint8_t *p,size_t n){memcpy((void*)a,p,n);}
+};
 HELPER
 static void adlnCaptureOwnedGolden(void*){assert(false && "ADL-N path outside this fixture");}
 static bool tglAlderLakeNGoldenRestore(void*){assert(false && "ADL-N path outside this fixture");return false;}
@@ -43,6 +62,24 @@ static bool fakeInit(void*,void*,const void*,uint8_t){return initOK;}
 extern "C" void consume(void*,void*,void*);
 asm(".text\n_globl_dummy:\n.globl _consume\n_consume:\npushq %r13\npushq %r15\nsubq $8,%rsp\nmovq %rdi,%r13\nmovq %rsi,%r15\ncallq *%rdx\naddq $8,%rsp\npopq %r15\npopq %r13\nretq\n");
 static void put(void *base,size_t off,void *p){memcpy((char*)base+off,&p,8);}
+static uint8_t *ram;
+alignas(16) static uint8_t streamer[0x2000],sched[0x1400],rcs[0x180],hwsp[0x100],
+ ring[0x200],slot[32],desc[0x80],ringVT[0x180],schedVT[0x190],pmap[32],pmapVT[0x180];
+static unsigned rebuilds,resumes;
+static void fakePDP(void*,void *out){memset(out,0,32);}
+static void rebuilt(void *r){assert(r==ring);++rebuilds;}
+static void resumed(void *s){assert(s==sched);++resumes;}
+static bool reset(void *r,void *c){
+ assert(r==ring && c==*(void**)slot);
+ ((void(*)(void*))(ram+0x3a396))(streamer);
+ return true; // The hardware reset succeeded even on a failed replay.
+}
+static void jump(uint8_t *p,void *target){
+ p[0]=0x48;p[1]=0xb8;memcpy(p+2,&target,8);p[10]=0xff;p[11]=0xe0;
+}
+static void branch(uint8_t *p,uint8_t op,uint8_t *dest){
+ int32_t rel=dest-(p+5);p[0]=op;memcpy(p+1,&rel,4);
+}
 int main(int argc,char**argv){
  assert(argc==2);std::ifstream f(argv[1],std::ios::binary);std::vector<char>d((std::istreambuf_iterator<char>(f)),{});
  auto code=(uint8_t*)mmap(nullptr,d.size(),7,MAP_PRIVATE|MAP_ANON,-1,0);assert(code!=MAP_FAILED);memcpy(code,d.data(),d.size());
@@ -85,6 +122,59 @@ int main(int argc,char**argv){
  put(owner,0x1268,nullptr);assert(!tglCPSRestore(ctx));
  printf("Native safe clone size0x%x: pointer reinstated, all other bytes preserved; reset/unknown callers unchanged\n",imageSize);
 
+ // Native streamer entry through beginReset, restore and the first
+ // replay consumer. No graphics hardware is mapped. Stop after resetRing.
+ // Give the modeled kext an ordinary rel32 placement near the bridge.
+ ram=(uint8_t*)mmap((void*)(((uintptr_t)tglNoPOSHBeginBridge&~4095ULL)+0x1000000),
+                    d.size(),7,MAP_PRIVATE|MAP_ANON,-1,0);
+ assert(ram!=MAP_FAILED);
+ memcpy(ram,code,d.size());
+ auto base=(uintptr_t)ram;
+ KernelPatcher patcher;
+ assert(tglQualifyNoPOSH(base,d.size()));
+ for(auto off:{0x3a3c8,0x3a421,0x3a422,0x3a423,0x3a427,0x3a52b,0x3a539,0x7c920,0x7c995}){
+  ram[off]^=1;assert(!tglInstallNoPOSHReset(patcher,0,base,d.size()));ram[off]^=1;
+ }
+ // Call the real restore via the wrapper, preserving its true return PC.
+ tglCPSRestoreOriginal=base+0x7c392;
+ jump(ram+0x1100,(void*)tglCPSRestore);
+ branch(ram+0x7c919,0xe8,ram+0x1100);
+ uint64_t cookie=12;put(ram,0xc8200,&cookie);
+ branch(ram+0x7c90a,0xe8,ram+0x1200);ram[0x1200]=0xc3; // initRingControl
+ jump(ram+0x4322e,(void*)rebuilt);branch(ram+0x3a42f,0xe9,ram+0x3a52b);
+ put(streamer,0x10,owner);put(streamer,0x20,sched);put(streamer,0x28,desc);
+ put(streamer,0x30,slot);put(streamer,0x68,hwsp);put(slot,0,ctx);
+ put(ctx,0x58,task);put(task,0x260,pmap);put(pmap,0,pmapVT);put(pmapVT,0x148,(void*)fakePDP);
+ put(owner,0x1240,hwsp);put(owner,0x1250,sched);put(sched,0,schedVT);put(schedVT,0x180,(void*)resumed);
+ put(ctx,0xb8,rcs);put(rcs,0x130,ring);put(rcs,0x18,owner);
+ put(ring,0,ringVT);put(ring,0x20,ctx);put(ringVT,0x168,(void*)reset);
+ TGLRecovery::StampOps ops{nullptr,nullptr,tglCheckedRCSReset};
+ auto attempt=[&](bool ok){
+  rebuilds=resumes=0;
+  auto prior=TGLRecovery::field<uint32_t>(rcs,0x17c);
+  auto result=TGLRecovery::resetAndResume(rcs,ops);
+  assert(rebuilds==unsigned(ok) && resumes==1);
+  assert(result.resetOK==ok && result.failuresAfter==prior+unsigned(!ok));
+ };
+ // Native ignores beginReset=false for a missing safe image.
+ attempt(true);
+ assert(!tglInstallNoPOSHReset(patcher,0,base,0x7c998));
+ assert(tglInstallNoPOSHReset(patcher,0,base,d.size()));
+ attempt(true); // installed but disabled
+ tglNoPOSHEnabled=true;
+ attempt(false); // missing safe image
+ put(owner,0x1268,descriptor);
+ *(uint32_t*)(saved+0x1008)=0x2244;*(uint32_t*)(saved+0x10d4)=0x21b0;
+ *(uint32_t*)(saved+0x100c)=0xffff0011;*(uint32_t*)(saved+0x10d8)=0x402b4000;
+ ctx[0x6e]=0x1c;
+ attempt(true);
+ assert(ctx[0x6e]==0xc && *(uint32_t*)(page+0x100c)==0xffff0001 && !*(uint32_t*)(page+0x10d8));
+ for(auto off:{0x1008,0x10d4}){saved[off]^=1;attempt(false);saved[off]^=1;}
+ cpuFail=true;attempt(false);cpuFail=false;
+ attempt(true); // no stale error
+ ctx[0x6c]=ring[0x40]=1;attempt(true);ctx[0x6c]=ring[0x40]=0;
+ tglNoPOSHEnabled=false;
+ puts("Native reset consumer, invalid safe images, successful retry and non-RCS control PASS");
  for(uint32_t old:{0U,0x800U,0xffffU}){auto word=payload[3],mask=word>>16;assert(((old&~mask)|(word&mask))==(old|0x200));}
  assert((payload[1]&0xff)+2==7 && payload[8]==0x05000000); // 3 LRI pairs + batch end
  for(uint32_t old=0;old<65536;++old){auto word=payload[7],mask=word>>16;assert(((old&~mask)|(word&mask))==(old|0x4000));}
