@@ -599,14 +599,14 @@ static bool tglCPSRestorePointer(void *context,uintptr_t caller) {
 // AND beginReset) gets the non-POSH CTX_CTRL and a zero POSH_LRCA.
 static bool tglNoPOSHEnabled {};
 static uint32_t tglNoPOSHCounts[TGLNoPOSH::Slots] {};
-static void tglNoPOSHAfterRestore(void *context,bool initCaller) {
+static bool tglNoPOSHAfterRestore(void *context,bool initCaller) {
  auto c=static_cast<uint8_t *>(context);
- if(!c || c[TGLNoPOSH::EngineOffset]!=0 || (c[TGLNoPOSH::FlagsOffset]&TGLNoPOSH::POSHFlag))return;
+ if(!c || c[TGLNoPOSH::EngineOffset]!=0 || (c[TGLNoPOSH::FlagsOffset]&TGLNoPOSH::POSHFlag))return false;
  auto buffer=*reinterpret_cast<uint8_t **>(c+0x98);
- if(!buffer || !tglCPSCPUAddress)return;
+ if(!buffer || !tglCPSCPUAddress)return false;
  auto image=reinterpret_cast<uint8_t *(*)(void *)>(tglCPSCPUAddress)(buffer);
  const auto result=TGLNoPOSH::sanitize(image,*reinterpret_cast<uint64_t *>(buffer+0x20));
- if(result&TGLNoPOSH::Mismatch) {__atomic_fetch_add(&tglNoPOSHCounts[TGLNoPOSH::LayoutMismatch],1,__ATOMIC_RELAXED);return;}
+ if(result&TGLNoPOSH::Mismatch) {__atomic_fetch_add(&tglNoPOSHCounts[TGLNoPOSH::LayoutMismatch],1,__ATOMIC_RELAXED);return false;}
  if(result&TGLNoPOSH::ZeroedLRCA)__atomic_fetch_add(&tglNoPOSHCounts[TGLNoPOSH::LRCAZeroed],1,__ATOMIC_RELAXED);
  if(result&TGLNoPOSH::ClearedControl)__atomic_fetch_add(&tglNoPOSHCounts[TGLNoPOSH::ControlCleared],1,__ATOMIC_RELAXED);
  // Same publication rule as tglCPSRestorePointer: lines 0x1000 and 0x10C0.
@@ -614,6 +614,7 @@ static void tglNoPOSHAfterRestore(void *context,bool initCaller) {
  asm volatile("clflush (%0)"::"r"(image+TGLNoPOSH::LRCAOffset):"memory");
  asm volatile("mfence":::"memory");
  __atomic_fetch_add(&tglNoPOSHCounts[initCaller?TGLNoPOSH::InitSanitized:TGLNoPOSH::ResetSanitized],1,__ATOMIC_RELAXED);
+ return true;
 }
 bool tglCPSRestore(void *context) {
  const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
@@ -625,12 +626,13 @@ bool tglCPSRestore(void *context) {
    __atomic_fetch_add(&tglNoPOSHCounts[TGLNoPOSH::FlagCleared],1,__ATOMIC_RELAXED);
  }
  const bool result=FunctionCast(tglCPSRestore,tglCPSRestoreOriginal)(context);
+ bool noPOSHOK=true;
  if(noPOSH) {
-  if(result)tglNoPOSHAfterRestore(context,caller==tglCPSRestoreCaller);
+  if(result)noPOSHOK=tglNoPOSHAfterRestore(context,caller==tglCPSRestoreCaller);
   else __atomic_fetch_add(&tglNoPOSHCounts[TGLNoPOSH::RestoreFalse],1,__ATOMIC_RELAXED);
  }
- if(result && caller==tglCPSRestoreCaller)adlnCaptureOwnedGolden(context);
- return result && tglCPSRestorePointer(context,caller) &&
+ if(result && noPOSHOK && caller==tglCPSRestoreCaller)adlnCaptureOwnedGolden(context);
+ return result && noPOSHOK && tglCPSRestorePointer(context,caller) &&
   (caller!=tglCPSRestoreCaller || tglAlderLakeNGoldenRestore(context));
 }
 bool tglCPSSerialize(void *,void *,OSSerialize *serializer) {
@@ -17675,11 +17677,21 @@ bool tglGpuRecResetGraphicsEngine(void *ring,void *context) {
  const auto ownList=*reinterpret_cast<uintptr_t *>(r+0x78);
  const uint8_t type=r[0x40];
  const int own=ownList==g.lists[0]?0:ownList==g.lists[1]?1:-1;
- if(!owner || owner!=tglHost.owner || !bar || !(domain&2) || own<0 || type!=own)return original(ring,context);
+ if(!owner || owner!=tglHost.owner || !bar || bar!=tglHostBase() || !(domain&2) || own<0 || type!=own)return original(ring,context);
  const int sibling=1-own;
  TGLGpuRec::List sl {},ol {};
  if(!TGLGpuRec::list(reinterpret_cast<const void *>(g.lists[sibling]),sibling,sl) ||
     !TGLGpuRec::list(reinterpret_cast<const void *>(g.lists[own]),own,ol)) {
+  tglGpuRecCount(TGLGpuRec::ListInvalid);return original(ring,context);
+ }
+ auto regsInRange=[](const TGLGpuRec::List &l) {
+  for(uint64_t i=0;i<l.count;++i) {
+   const uint32_t off=TGLGpuRec::reg(l,i);
+   if((off&3) || off>tglHost.barSize-4)return false;
+  }
+  return true;
+ };
+ if(!regsInRange(sl) || !regsInRange(ol)) {
   tglGpuRecCount(TGLGpuRec::ListInvalid);return original(ring,context);
  }
  auto wake=reinterpret_cast<void (*)(void *,bool,unsigned)>(g.forceWake);
@@ -17719,7 +17731,7 @@ bool tglGpuRecResetGraphicsEngine(void *ring,void *context) {
   (void)tglGpuRecRead(bar,TGLGpuRec::ResetControl[sibling]);
   tglGpuRecCount(TGLGpuRec::SiblingResumes);
  }
- const uint32_t extrasFixed=tglGpuRecFixExtras(owner,bar,false);
+ const uint32_t extrasFixed=ok?tglGpuRecFixExtras(owner,bar,false):0;
  const uint32_t siblingHWS=tglGpuRecRead(bar,TGLGpuRec::reg(sl,0));
  const bool lost=snapshot[0]?siblingHWS==0:true;
  const bool reset=!kick || (snapshot[0] && siblingHWS==0);
