@@ -13588,6 +13588,27 @@ bool XE::finishTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_addr
 				{0x48,0xB9,0x04,0x02,0x00,0x7A,0x21,0x70,0x10,0x40},
 				{0x48,0xBF,0x04,0x02,0x00,0x7A,0x21,0x72,0x10,0x50},
 				{0x48,0xBB,0x04,0x02,0x00,0x7A,0x94,0x44,0x10,0x20}};
+			// Compare i915 gen12_emit_flush_rcs ordering on the affected TGL B0
+			// host. The first packet already flushes HDC and stalls CS. Keep
+			// state/command invalidation and both post-sync writes, but avoid
+			// another HDC flush during invalidation. Check the intervening stores
+			// and both output offsets before selecting this experimental variant.
+			const uint8_t renderStores[] {
+				0x48,0x89,0x7D,0xA0,0x89,0x55,0xA8,0x89,0x45,0xC4,0x31,0xC0,0x48,0x89,0x45,0xC8};
+			const uint8_t renderOutput[] {
+				0x48,0x89,0x5D,0xB8,0x89,0x55,0xC0,0x49,0x89,0x46,0x28,0x49,0x89,0x5E,0x18,
+				0x49,0x89,0x76,0x10,0x49,0x89,0x3E,0x48,0x8B,0x45,0xC0,0x49,0x89,0x46,0x20,
+				0x48,0x8B,0x45,0xA8,0x49,0x89,0x46,0x08};
+			const bool splitHDC=checkKernelArgument("-wex-tgl-split-hdc") && hostOK &&
+				checkKernelArgument("-disablegfxfirmware") &&
+				XELP::kernelOS(version)==XELP::OS::Sequoia && xeProfile.identity==0x9A498086 &&
+				xeProfile.revision==1 && !xeProfile.overridden() && size>=0x51A6A &&
+				!memcmp(reinterpret_cast<void *>(address+0x51A2A),renderStores,sizeof(renderStores)) &&
+				!memcmp(reinterpret_cast<void *>(address+0x51A44),renderOutput,sizeof(renderOutput));
+			const uint8_t invalidateOnly[] {0x48,0xBB,0x04,0x00,0x00,0x7A,0x94,0x44,0x10,0x20};
+			auto flushBytes=[&](size_t n) -> const uint8_t * {
+				return splitHDC && flushSites[n]==0x51A3A ? invalidateOnly : flushReplace[n];
+			};
 			bool flushOK=size>0x85410 &&
 				patcher.solveSymbol<mach_vm_address_t>(index,"__ZN24IGHardwareRingBufferMain18commitStampCommandEjb",address,size)==address+0x84DC8 &&
 				patcher.solveSymbol<mach_vm_address_t>(index,"__ZN24IGHardwareRingBufferMain10writeFlushEv",address,size)==address+0x853A6;
@@ -13600,11 +13621,12 @@ bool XE::finishTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_addr
 			patcher.clearError();
 			for (size_t n=0;flushOK && n<arrsize(flushSites);++n) {
 				auto site=reinterpret_cast<uint8_t *>(address+flushSites[n]);
-				KernelPatcher::LookupPatch patch {currentGraphics,flushFind[n],flushReplace[n],sizeof(flushFind[n]),1};
+				KernelPatcher::LookupPatch patch {currentGraphics,flushFind[n],flushBytes(n),sizeof(flushFind[n]),1};
 				patcher.applyLookupPatch(&patch,site,sizeof(flushFind[n])+1);
-				flushOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(site,flushReplace[n],sizeof(flushReplace[n]));
+				flushOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(site,flushBytes(n),sizeof(flushFind[n]));
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRCSCompletionFlushReady",flushOK);
+			IORegistryEntry::getRegistryRoot()->setProperty("TGLRenderPassSplitHDCReady",flushOK && splitHDC);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRenderPassFlushReady",flushOK);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRenderPassTileFlushReady",flushOK);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRenderPassConstAlternativeReady",flushOK);

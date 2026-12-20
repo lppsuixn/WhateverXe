@@ -159,6 +159,7 @@
   "-wex-blmin": [],
   "-wex-edp-wake-cycle": [],
   "-wex-lid-refresh": [],
+  "-wex-tgl-split-hdc": [],
   "-wex-tgl-s0-csb-resync": [],
   "-wex-tgl-edp-refdiag": ["-wex-tgl-displaywake-pwm"]
 }

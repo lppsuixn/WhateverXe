@@ -433,6 +433,16 @@ test-only output buffers check prefix truncation across the formatting calls;
 the real 1200-byte output is checked separately. No GPU or native panic is
 executed by these tests.
 
+`tgl_render_flush_native` replays the guarded render-pass stores of a pinned
+accelerator. It compiles the production flush selection and patch loop with
+modeled symbol lookup, arguments and patch writes. The default retains both
+HDC flushes. The optional Sequoia TGL B0 host-scheduler comparison follows
+[the i915 Gen12 flush and invalidate ordering](https://codebrowser.dev/linux/linux/drivers/gpu/drm/i915/gt/gen8_engine_cs.c.html#246).
+Only the second HDC bit may clear. Check the preceding CS stall, both scratch
+writes, state and command invalidation, surrounding bytes and outer emitters.
+Vary scheduler, OS, physical and overridden identity, revision and donor stores.
+This checks CPU emission, not live patch installation or GPU progress.
+
 `tgl_recovery` runs the production wrapper and helper against ABI-matched
 reset, scheduler, event-machine, submit and wait callees. The exact TGL donor's
 successful non-render branch provides the increment/submit/one-second wait
