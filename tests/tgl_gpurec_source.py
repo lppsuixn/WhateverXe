@@ -26,4 +26,15 @@ assert '(g.resumeStreamer)(' not in s
 scan = s[s.index('static void mtlPoshScan('):]
 scan = scan[:scan.index('\n}\n')]
 assert 'tglNoPOSHEnabled' in scan.split('forEachMatch')[0]
+
+# stampfix: only act on NULL eventTimeout returns, validate LUT bounds and activeContexts vtable.
+ev = s[s.index('void *tglGpuRecEventTimeout('):]
+ev = ev[:ev.index('\n}\n')]
+assert 'if(channel) {TGLGpuRec::forget(' in ev
+assert 'features&0x20' in ev
+assert '!g.lut || !g.lutSCI' in ev
+assert 'TGLGpuRec::complete(' in ev
+assert 'lutSCIPtr+TGLGpuRec::Stamps<=address+size' in s
+assert 'lutPtr+TGLGpuRec::Stamps<=address+size' in s
+assert '"TGLStampFixReady"' in s
 print('tgl_gpurec_source: ok')

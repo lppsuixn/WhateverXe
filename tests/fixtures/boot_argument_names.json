@@ -164,6 +164,7 @@
   "-wex-mtl-poshfix": [],
   "-wex-tgl-gpurec": [],
   "-wex-tgl-gpurec-halt": [],
+  "-wex-tgl-stampfix": [],
   "-wex-tgl-s0-csb-resync": [],
   "-wex-tgl-edp-refdiag": ["-wex-tgl-displaywake-pwm"]
 }
