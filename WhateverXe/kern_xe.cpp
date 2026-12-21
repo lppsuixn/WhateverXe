@@ -17861,27 +17861,48 @@ void *tglGpuRecEventTimeout(void *machine,int index) {
  void *channel=FunctionCast(tglGpuRecEventTimeout,tglGpuRecOrgTimeout)(machine,index);
  auto &g=tglGpuRec;
  if(!g.stamps || !machine || index<0 || index>=int(TGLGpuRec::Stamps))return channel;
- if(channel) {TGLGpuRec::forget(g.stampState,unsigned(index));return channel;}
+ const unsigned i=static_cast<unsigned>(index);
+ if(channel) {TGLGpuRec::forget(g.stampState,i);return channel;}
+ auto decline=[&]() -> void * {
+  TGLGpuRec::forget(g.stampState,i);
+  tglGpuRecCount(TGLGpuRec::StampDeclined);
+  return nullptr;
+ };
  auto owner=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(machine)+0x10);
- if(!owner || owner!=tglHost.owner || !g.lut || !g.lutSCI)return channel;
+ if(!owner || owner!=tglHost.owner)return decline();
+ // Like eventTimeout+0x1B, exclude display before any engine or task access.
+ // Native setup at 0x27DC7 assigns 6..9 (SCI) or 60..63 (ordinary).
  const int first=*reinterpret_cast<int *>(owner+0x11A0),last=*reinterpret_cast<int *>(owner+0x11A4);
- auto task=*reinterpret_cast<void **>(owner+0x150);
- auto stamps=task?reinterpret_cast<volatile uint32_t *(*)(void *)>(g.getStamps)(task):nullptr;
+ if(first<=index && index<=last)return decline();
+ uint64_t features;memcpy(&features,owner+0x1190,sizeof(features));
+ if(features&0x20)return decline();
+ const bool sci=(features&0x18000)!=0;
+ const auto lut=sci?g.lutSCI:g.lut;
+ if(!lut || i>=(sci?6U:60U))return decline();
+ const uint8_t engine=lut[i];
+ if(engine>=6)return decline();
  auto scheduler=*reinterpret_cast<uint8_t **>(owner+0x1250);
  auto vtable=scheduler?*reinterpret_cast<uintptr_t **>(scheduler):nullptr;
- if(!stamps || !vtable || vtable[0x198/8]!=g.activeContexts) {tglGpuRecCount(TGLGpuRec::StampDeclined);return channel;}
- volatile uint32_t *stamp=stamps+unsigned(index)*TGLGpuRec::StampStride;
- const uint32_t returned=stamp[0],submitted=stamp[2];
- uint64_t features;memcpy(&features,owner+0x1190,sizeof(features));
- // Native reason 2 (features & 0x20 at 0x15F55): not an orphan, leave it.
- if(features&0x20) {tglGpuRecCount(TGLGpuRec::StampDeclined);return channel;}
- const uint8_t engine=((features&0x18000)?g.lutSCI:g.lut)[index]; // native eventTimeout selection
+ if(!vtable || vtable[0x198/8]!=g.activeContexts ||
+    !*reinterpret_cast<void **>(scheduler+0xCA0+engine*8))return decline();
+ auto task=*reinterpret_cast<void **>(owner+0x150);
+ auto stamps=task?reinterpret_cast<volatile uint32_t *(*)(void *)>(g.getStamps)(task):nullptr;
+ if(!stamps)return decline();
+ volatile uint32_t *stamp=stamps+i*TGLGpuRec::StampStride;
+ uint32_t returned=__atomic_load_n(stamp,__ATOMIC_ACQUIRE);
+ const uint32_t submitted=__atomic_load_n(stamp+2,__ATOMIC_ACQUIRE);
  void *a=nullptr,*b=nullptr;uint64_t ticks=0;
  reinterpret_cast<void (*)(void *,uint32_t,void **,uint64_t *,void **)>(g.activeContexts)(scheduler,engine,&a,&ticks,&b);
- if(!TGLGpuRec::complete(g.stampState,unsigned(index),returned,submitted,first<=index && index<=last,a || b)) {
+ if(__atomic_load_n(stamp+2,__ATOMIC_ACQUIRE)!=submitted ||
+    __atomic_load_n(stamp,__ATOMIC_ACQUIRE)!=returned)return decline();
+ if(!TGLGpuRec::complete(g.stampState,i,returned,submitted,false,a || b)) {
   tglGpuRecCount(TGLGpuRec::StampDeclined);return channel;
  }
- stamp[0]=submitted; // the value the GPU would have written
+ // Never overwrite GPU progress or promote a newer submission. Only the
+ // winner of the returned-word comparison may notify the event machine.
+ if(__atomic_load_n(stamp+2,__ATOMIC_ACQUIRE)!=submitted ||
+    !__atomic_compare_exchange_n(stamp,&returned,submitted,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+  return decline();
  const uint64_t bits=1ULL<<index;
  reinterpret_cast<void (*)(void *,const uint64_t *)>(g.signal)(owner,&bits);
  tglGpuRecCount(TGLGpuRec::StampFixes);
@@ -17897,17 +17918,13 @@ bool tglGpuRecSerialize(void *,void *,OSSerialize *serializer) {
  auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
-static __attribute__((noinline)) bool tglInstallGpuRec(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size,bool registers,bool stamps,bool halt) {
+static __attribute__((noinline)) bool tglInstallGpuRegisters(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size,bool halt) {
  struct Site {const char *symbol;uint32_t offset;};
  static const Site sites[] {
   {"__ZN20IGHardwareRingBuffer19resetGraphicsEngineEP17IGHardwareContext",0x43576},
   {"__ZN16IntelAccelerator13SafeForceWakeEbj",0x28C2A},
   {"__ZN16IntelAccelerator20getDefaultResetValueEj",0x2E60A},
   {"__ZN12IGScheduler515processGPUResetE10IGHwCsTypeP17IGHardwareContext",0x380D8},
-  {"__ZN12IGScheduler517getActiveContextsE10IGHwCsTypePP17IGHardwareContextPyS3_",0x380EC},
-  {"__ZNK11IGAccelTask9getStampsEv",0x8248},
-  {"__ZN16IntelAccelerator17signalStampUpdateERK8IGBitSetILm64EE",0x2AB4E},
-  {"__ZN19IGAccelEventMachine12eventTimeoutEi",0x15F22},
   {"__ZN16IntelAccelerator17initModeRegistersEv",0x28E1A},
   {"__ZN26IGHardwareCommandStreamer515processGPUResetEv",0x3A396},
   {"_rcsResetRegisters",0x14B2B0},
@@ -17926,7 +17943,6 @@ static __attribute__((noinline)) bool tglInstallGpuRec(KernelPatcher &patcher,si
   0xC7,0x80,0xE0,0x24,0x00,0x00,0x80,0x25,0x00,0x00,0xC7,0x80,0xF0,0x24,0x00,0x00,0x1C,0x73,0x00,0x00,
   0xC7,0x80,0xF4,0x24,0x00,0x00,0x44,0x22,0x00,0x00,0x0F,0xBA,0xA7,0xE6,0x0F,0x00,0x00,0x19,0x73,0x14,
   0xC7,0x80,0xF8,0x24,0x00,0x00,0x51,0x23,0x00,0x10,0xC7,0x80,0xFC,0x24,0x00,0x00,0x41,0x23,0x00,0x10};
- static const uint8_t lutSCI[] {0x48,0x8D,0x35},lut[] {0x48,0x8D,0x1D},scheduler[] {0x48,0x8B,0xB8,0x50,0x12,0x00,0x00};
  static const uint8_t element[] {0x8B,0x47,0x50,0x48,0xC1,0xE0,0x04,0x48,0x8B,0x5C,0x07,0x30,0x48,0x85,0xDB,0x0F,0x84,0x5D,0x01,0x00,0x00};
  bool ok=size>0x14B2B0+0x18;
  for(const auto &s:sites)ok=ok && patcher.solveSymbol<mach_vm_address_t>(index,s.symbol,address,size)==address+s.offset;
@@ -17937,8 +17953,7 @@ static __attribute__((noinline)) bool tglInstallGpuRec(KernelPatcher &patcher,si
   !memcmp(at(0x43625),flags,sizeof(flags)) && !memcmp(at(0x380DC),s5,sizeof(s5)) &&
   !memcmp(at(0x28E7E),rcu,sizeof(rcu)) && !memcmp(at(0x28F27),nonpriv,sizeof(nonpriv)) &&
   !memcmp(at(0x28EBA),whitelist,sizeof(whitelist)) &&
-  at(0x3A3A4)[0]==0xB8 && (head==7 || (head==11 && tglCSB12Enabled)) && !memcmp(at(0x3A3B9),element,sizeof(element)) &&
-  !memcmp(at(0x15F5D),lutSCI,sizeof(lutSCI)) && !memcmp(at(0x15F67),lut,sizeof(lut)) && !memcmp(at(0x15F7B),scheduler,sizeof(scheduler));
+  at(0x3A3A4)[0]==0xB8 && (head==7 || (head==11 && tglCSB12Enabled)) && !memcmp(at(0x3A3B9),element,sizeof(element));
  static const uint8_t haltHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x41,0x89,0xF6,0x49,0x89,
   0xFF,0x48,0x8B,0x7F,0x10,0xBE,0x01,0x00,0x00,0x00,0xBA,0x07,0x00,0x00,0x00};
  static const uint8_t haltBody[] {0x49,0x8B,0x7F,0x10,0x44,0x89,0xF0,0x48,0x6B,0xC0,0x79,0x48,0x8D,0x0D,0x82,0x0D,0x08,0x00,
@@ -17947,7 +17962,7 @@ static __attribute__((noinline)) bool tglInstallGpuRec(KernelPatcher &patcher,si
   0x0D,0xCC,0x0C,0x08,0x00,0x44,0x8B,0x64,0x08,0x3D,0x48,0x8B,0x87,0x40,0x12,0x00,0x00,0x42,0x8B,0x0C,0x20,0x42,0xC7,0x04,
   0x20,0x00,0x00,0x01,0x00};
  bool haltOK=false;
- if(ok && registers && halt) {
+ if(ok && halt) {
   uint32_t rcsControl=0,ccsControl=0;
   memcpy(&rcsControl,at(0xD7730+0x3D),4);memcpy(&ccsControl,at(0xD7730+0x79+0x3D),4);
   int32_t wakeRel=0;memcpy(&wakeRel,at(0x56998),4);
@@ -17963,40 +17978,84 @@ static __attribute__((noinline)) bool tglInstallGpuRec(KernelPatcher &patcher,si
  }
  auto &g=tglGpuRec;
  if(ok) {
-  int32_t d1=0,d2=0;memcpy(&d1,at(0x15F60),4);memcpy(&d2,at(0x15F6A),4);
-  const uintptr_t lutSCIPtr=reinterpret_cast<uintptr_t>(at(0x15F64))+static_cast<intptr_t>(d1);
-  const uintptr_t lutPtr=reinterpret_cast<uintptr_t>(at(0x15F6E))+static_cast<intptr_t>(d2);
-  const bool lutOK=lutSCIPtr>=address && lutSCIPtr+TGLGpuRec::Stamps<=address+size &&
-   lutPtr>=address && lutPtr+TGLGpuRec::Stamps<=address+size;
-  if(!lutOK)ok=false;
-  else {
-   g.forceWake=address+0x28C2A;g.nativeDefault=address+0x2E60A;g.s5Process=address+0x380D8;
-   g.activeContexts=address+0x380EC;g.getStamps=address+0x8248;g.signal=address+0x2AB4E;
-   g.lists[0]=address+0x14B2B0;g.lists[1]=address+0x14AEB8;
-   g.lutSCI=reinterpret_cast<const uint8_t *>(lutSCIPtr);
-   g.lut=reinterpret_cast<const uint8_t *>(lutPtr);
-   if(haltOK) {g.haltStreamer=address+0x56978;g.resumeStreamer=address+0x56A2E;}
-  }
+  g.forceWake=address+0x28C2A;g.nativeDefault=address+0x2E60A;g.s5Process=address+0x380D8;
+  g.lists[0]=address+0x14B2B0;g.lists[1]=address+0x14AEB8;
+  if(haltOK) {g.haltStreamer=address+0x56978;g.resumeStreamer=address+0x56A2E;}
  }
- if(ok && registers) {
+ if(ok) {
   KernelPatcher::RouteRequest route {"__ZN20IGHardwareRingBuffer19resetGraphicsEngineEP17IGHardwareContext",
    tglGpuRecResetGraphicsEngine,tglGpuRecOrgReset};
-  g.registers=patcher.routeMultiple(index,&route,1,address,size) && tglGpuRecOrgReset;
+  ok=patcher.routeMultiple(index,&route,1,address,size) && tglGpuRecOrgReset;
   patcher.clearError();
-  g.halt=g.registers && haltOK;
+  g.halt=ok && haltOK;
  }
- if(ok && stamps) {
-  KernelPatcher::RouteRequest route {"__ZN19IGAccelEventMachine12eventTimeoutEi",tglGpuRecEventTimeout,tglGpuRecOrgTimeout};
-  g.stamps=patcher.routeMultiple(index,&route,1,address,size) && tglGpuRecOrgTimeout;
-  patcher.clearError();
+ return ok;
+}
+static bool tglInstallStampFix(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ struct Site {const char *symbol;uint32_t offset;};
+ static const Site sites[] {
+  {"__ZN12IGScheduler517getActiveContextsE10IGHwCsTypePP17IGHardwareContextPyS3_",0x380EC},
+  {"__ZNK11IGAccelTask9getStampsEv",0x8248},
+  {"__ZN16IntelAccelerator17signalStampUpdateERK8IGBitSetILm64EE",0x2AB4E},
+  {"__ZN19IGAccelEventMachine12eventTimeoutEi",0x15F22},
+  {"__ZN26IGHardwareCommandStreamer517getActiveContextsEPP17IGHardwareContextPyS2_",0x3A316},
+  {"__ZNK20IGSharedMappedBuffer17getVirtualAddressEv",0x10B60},
+ };
+ bool ok=size>=0x38109;
+ for(const auto &s:sites)ok=ok && patcher.solveSymbol<mach_vm_address_t>(index,s.symbol,address,size)==address+s.offset;
+ patcher.clearError();
+ if(!ok)return false;
+ auto at=[address](uint32_t offset){return reinterpret_cast<const uint8_t *>(address+offset);};
+ // Match the native owner, display/feature gates, LUT selection and scheduler
+ // ABI. Resolve relative operands separately from their instruction bytes.
+ static const uint8_t gates[] {
+  0x48,0x8B,0x47,0x10,0x39,0xB0,0xA0,0x11,0,0,0x7F,9,0x44,0x39,0xA8,0xA4,0x11,0,0,0x7D,0x79,
+  0x48,0x8B,0x88,0x90,0x11,0,0,0xF6,0xC1,0x20,0x75,0x4E,0x44,0x89,0xEA,0x48,0x8D,0x35};
+ static const uint8_t lut[] {0x48,1,0xD6,0x48,0x8D,0x1D};
+ static const uint8_t select[] {0x48,1,0xD3,0xF7,0xC1,0,0x80,1,0,0x48,0x0F,0x45,0xDE,0x48,0x8B,0xB8,0x50,0x12,0,0};
+ static const uint8_t active[] {0x49,0x8B,0x46,0x10,0x48,0x8B,0xB8,0x50,0x12,0,0,0x48,0x8B,7,
+  0x4C,0x8D,0x65,0xC8,0x48,0x8D,0x4D,0xD0,0x48,0x8D,0x5D,0xC0,0x44,0x89,0xFE,0x4C,0x89,0xE2,
+  0x49,0x89,0xD8,0xFF,0x90,0x98,1,0,0};
+ static const uint8_t streamer[] {0x89,0xF0,0x48,0x8B,0xBC,0xC7,0xA0,0x0C,0,0,0x48,0x89,0xD6,0x48,0x89,0xCA,0x4C,0x89,0xC1,0x5D,0xE9};
+ static const uint8_t task[] {0x48,0x8B,0xBF,0x50,1,0,0,0xE8};
+ static const uint8_t mapped[] {0x48,0x8B,0xBF,0x88,2,0,0,0x5D,0xE9};
+ static const uint8_t stride[] {0x48,0x89,0xD9,0x48,0xC1,0xE1,6,0x44,0x8B,0x2C,8};
+ auto target=[&](uint32_t next) {
+  int32_t rel;memcpy(&rel,at(next-4),4);return int64_t(next)+rel;
+ };
+ if(memcmp(at(0x15F39),gates,sizeof(gates)) || memcmp(at(0x15F64),lut,sizeof(lut)) ||
+    memcmp(at(0x15F6E),select,sizeof(select)) || memcmp(at(0x16041),active,sizeof(active)) ||
+    memcmp(at(0x380F0),streamer,sizeof(streamer)) || target(0x38109)!=0x3A316 ||
+    memcmp(at(0x2AB7E),task,sizeof(task)) || target(0x2AB8A)!=0x8248 ||
+    memcmp(at(0x824C),mapped,sizeof(mapped)) || target(0x8259)!=0x10B60 ||
+    memcmp(at(0x2ABDB),stride,sizeof(stride)))return false;
+ const auto sci=target(0x15F64),normal=target(0x15F6E);
+ if(sci<0 || normal<0 || uint64_t(sci)>size-6 || uint64_t(normal)>size-60)return false;
+ const auto normalTable=at(static_cast<uint32_t>(normal)),sciTable=at(static_cast<uint32_t>(sci));
+ for(unsigned i=0;i<60;++i) {
+  // Ordinary ranges start at 0,24,32,36,44,52. SCI maps one index per engine.
+  const unsigned engine=(i>=24)+(i>=32)+(i>=36)+(i>=44)+(i>=52);
+  if(normalTable[i]!=engine || (i<6 && sciTable[i]!=i))return false;
  }
+ auto &g=tglGpuRec;
+ g.activeContexts=address+0x380EC;g.getStamps=address+0x8248;g.signal=address+0x2AB4E;
+ g.lutSCI=sciTable;g.lut=normalTable;
+ KernelPatcher::RouteRequest route {"__ZN19IGAccelEventMachine12eventTimeoutEi",tglGpuRecEventTimeout,tglGpuRecOrgTimeout};
+ const bool ready=patcher.routeMultiple(index,&route,1,address,size) && tglGpuRecOrgTimeout;
+ patcher.clearError();
+ return ready;
+}
+static __attribute__((noinline)) bool tglInstallGpuRec(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size,bool registers,bool stamps,bool halt) {
+ auto &g=tglGpuRec;
+ if(registers)g.registers=tglInstallGpuRegisters(patcher,index,address,size,halt);
+ if(stamps)g.stamps=tglInstallStampFix(patcher,index,address,size);
  auto root=IORegistryEntry::getRegistryRoot();
  if(registers)root->setProperty("TGLGpuRecReady",g.registers);
  if(registers)root->setProperty("TGLGpuRecWithPOSH",!__atomic_load_n(&tglNoPOSHEnabled,__ATOMIC_ACQUIRE));
  if(registers && halt)root->setProperty("TGLGpuRecHaltReady",g.halt);
  if(stamps)root->setProperty("TGLStampFixReady",g.stamps);
  if(auto live=OSSerializer::forTarget(nullptr,tglGpuRecSerialize)) {root->setProperty("TGLGpuRecLive",live);live->release();}
- return ok;
+ return (registers && g.registers) || (stamps && g.stamps);
 }
 }
 

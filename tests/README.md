@@ -295,6 +295,22 @@ progress or recovery from a hang.
 
 ## Maintaining test contracts
 
+For changes to Tiger Lake orphan stamp completion, require `tgl_gpurec`,
+`tgl_gpurec_source`, `tgl_stampfix` and `tgl_stampfix_native` with
+`--accelerator` pointing to an accepted AppleIntelTGLGraphics image.
+The source check is wiring lint. The default stamp replay compiles the
+production timeout hook with modeled task, scheduler and notification
+callbacks. Native eventTimeout at 0x15F39 excludes display indices before
+engine access. Exercise both index layouts, real restart delegation, active
+contexts, changed submissions, GPU progress and reentry. Only two idle NULL
+timeouts with the same pending pair may advance the returned word and signal
+once. The native mode also compiles the installers against pinned image bytes
+and symbols with simulated routing. Check equivalent relocated tables, wrong
+callees and independent register and stamp admission. These checks do not
+execute kernel routing, establish scheduler locking or verify GPU retirement
+and display recovery on hardware.
+
+
 `tgl_vdenc_cpp` checks legacy AVC VDEnc conversion within a padded native-owned
 segment against Intel media-driver 20.1.1 Gen9 KBL/Gen12 packet definitions and
 the Gen12 AVC writer. Preserve bound resource addresses, preceding/following

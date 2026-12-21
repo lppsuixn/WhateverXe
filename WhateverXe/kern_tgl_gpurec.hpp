@@ -192,11 +192,13 @@ inline bool resumeWanted(uint32_t control) {return control!=0xFFFFFFFFU && (cont
 
 // Orphan stamp completion. Called only after eventTimeout returned NULL; a
 // returned channel (reason 6, real restart) only resets the strike count.
-struct StampState {uint32_t value[Stamps]; uint8_t strikes[Stamps];};
-inline void forget(StampState &s,unsigned i) {if(i<Stamps)s.strikes[i]=0;}
+// Zero is unarmed: a pending pair always has distinct values. Consume the
+// first observation exactly once, including on concurrent timeout callbacks.
+struct StampState {uint64_t pending[Stamps];};
+inline void forget(StampState &s,unsigned i) {if(i<Stamps)__atomic_store_n(&s.pending[i],0,__ATOMIC_RELEASE);}
 // true: write returned=submitted and signal. Only an idle engine qualifies
 // (getActiveContexts finds none, as in native reason 4, 0x16076..0x160A1):
-// the second consecutive NULL timeout of the same submitted value completes
+// the second consecutive NULL timeout of the same returned/submitted pair completes
 // it. An engine with an active context (native reason 5) never completes and
 // resets the count: that work may be legitimately queued behind a long job.
 // Seen on hardware: after a -wex-tgl-gpurec recovery the hung client's stamp
@@ -204,13 +206,13 @@ inline void forget(StampState &s,unsigned i) {if(i<Stamps)s.strikes[i]=0;}
 // commandQueueStop -> finishEvent -> eventTimeout -> checkForProgress forever.
 // The display stamp range (reason 1) never completes.
 inline bool complete(StampState &s,unsigned i,uint32_t returned,uint32_t submitted,bool display,bool engineActive) {
- if(i>=Stamps || display)return false;
- if(engineActive || returned==submitted || static_cast<int32_t>(submitted-returned)<0) {forget(s,i);return false;}
- if(s.value[i]!=submitted) {s.value[i]=submitted;s.strikes[i]=0;}
- if(s.strikes[i]<255)++s.strikes[i];
- const bool done=s.strikes[i]>=2;
- if(done)forget(s,i);
- return done;
+ if(i>=Stamps)return false;
+ if(display || engineActive || static_cast<int32_t>(submitted-returned)<=0) {forget(s,i);return false;}
+ const uint64_t pair=(uint64_t(submitted)<<32)|returned;
+ uint64_t previous=__atomic_load_n(&s.pending[i],__ATOMIC_ACQUIRE);
+ const bool second=previous==pair;
+ return __atomic_compare_exchange_n(&s.pending[i],&previous,second?0:pair,false,
+                                    __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE) && second;
 }
 }
 #endif
