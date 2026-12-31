@@ -376,6 +376,7 @@ static bool tglBlitDeferredSerialize(void *,void *,OSSerialize *serializer) {
 }
 
 namespace {
+void (*tglFlipArm)(void *,const TGLRecovery::Result &,uint32_t) {};
 uint32_t tglRecoveryCalls {}, tglRecoveryReturns {};
 uint64_t tglRecoveryRecords[16][16] {};
 TGLRecovery::StampOps tglRecoveryStamp {};
@@ -405,6 +406,7 @@ void XE::wrapTGLRecovery(void *channel) {
 		q[12]=static_cast<uint8_t>(result.stamp);q[13]=result.targetStamp;q[14]=result.observedStamp;
 		__atomic_store_n(&q[15],1,__ATOMIC_RELEASE);
 	}
+	if(auto arm=__atomic_load_n(&tglFlipArm,__ATOMIC_ACQUIRE))arm(channel,result,n+1);
 	__atomic_fetch_add(&tglRecoveryReturns,1,__ATOMIC_RELEASE);
 }
 
@@ -757,6 +759,7 @@ static __attribute__((noinline)) bool tglQualifyNoPOSH(mach_vm_address_t address
   !memcmp(at(0xB0BC0),params,sizeof(params)) &&
   control==TGLNoPOSH::ControlRegister && lrca==TGLNoPOSH::LRCARegister;
 }
+namespace TGLFlipSync { static bool install(KernelPatcher &,size_t,mach_vm_address_t,size_t); }
 static bool tglInstallGpuRec(KernelPatcher &,size_t,mach_vm_address_t,size_t,bool,bool,bool);
 // Constructor return is before scheduler submission. This covers fresh RCS
 // images and safe-image clones; beginReset later restores the qualified image.
@@ -14208,6 +14211,15 @@ bool XE::finishTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_addr
 					if(stamps)IORegistryEntry::getRegistryRoot()->setProperty("TGLStampFixReady",false);
 					if(registers && halt)IORegistryEntry::getRegistryRoot()->setProperty("TGLGpuRecHaltReady",false);
 				}
+				if(checkKernelArgument("-wex-tgl-flip-sync")) {
+					const bool osOK=XELP::kernelOS(version)==XELP::OS::Sequoia;
+					const bool prereq=registers && recoveryRequested && recoveryOK && hostOK && tglGT2Detected && tglGT2Ready &&
+						osOK && !adlnDetected;
+					const bool ready=prereq && TGLFlipSync::install(patcher,index,address,size);
+					if(!ready)SYSLOG("igfx","TGL flip sync unavailable (reg %d rec %d/%d host %d gt2 %d/%d os %d adln %d)",
+						registers,recoveryRequested,recoveryOK,hostOK,tglGT2Detected,tglGT2Ready,osOK,adlnDetected);
+					IORegistryEntry::getRegistryRoot()->setProperty("TGLFlipSyncReady",ready);
+				}
 				if(halt && !registers)IORegistryEntry::getRegistryRoot()->setProperty("TGLGpuRecHaltReady",false);
 			}
 			// These resource checks also precede probe/start. Include them in
@@ -16741,7 +16753,7 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
   // can finish. Functional startup checks do not depend on capture capacity.
   if (!tglHost.captureStarted) {
    tglHost.captureStarted=true;tglHost.barSize=callbackXE->tglAcceleratorBARSize;
-   tglHost.startThread=reinterpret_cast<uintptr_t>(current_thread());tglHost.owner=that;
+   tglHost.startThread=reinterpret_cast<uintptr_t>(current_thread());__atomic_store_n(&tglHost.owner,that,__ATOMIC_RELEASE);
   }
 	}
 	tglObserveAccelerator(that, 2, false, 0, reinterpret_cast<uintptr_t>(provider));
@@ -16755,7 +16767,7 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
    uint64_t end; tglHostClock(&end);
    IORegistryEntry::getRegistryRoot()->setProperty("TGLHostStartupEnd",end,64);
    __atomic_store_n(&tglHost.startupDone,true,__ATOMIC_RELEASE);
-  } else tglHost.owner=nullptr;
+  } else __atomic_store_n(&tglHost.owner,static_cast<void *>(nullptr),__ATOMIC_RELEASE);
  }
  tglHost.startingOwner=nullptr;
 	tglObserveAccelerator(that, 2, true, result, reinterpret_cast<uintptr_t>(provider));
@@ -17018,7 +17030,7 @@ bool XE::configureAlderLakeNWithGT(IOService *that, IOPCIDevice *provider, IOMem
 void XE::wrapTGLAcceleratorStop(IOService *that,IOService *provider) {
  // Stop collecting before native teardown; the serializer only copies storage.
  // Never clear/reuse records while a pending hook can still finish its pair.
- if (tglHost.owner==that) tglHost.owner=nullptr;
+ if (tglHost.owner==that) __atomic_store_n(&tglHost.owner,static_cast<void *>(nullptr),__ATOMIC_RELEASE);
  if (__atomic_load_n(&callbackXE->tglAcceleratorOwner,__ATOMIC_ACQUIRE)==that)
   __atomic_store_n(&callbackXE->tglAcceleratorOwner,static_cast<void *>(nullptr),__ATOMIC_RELEASE);
  FunctionCast(wrapTGLAcceleratorStop,callbackXE->orgTGLAcceleratorStop)(that,provider);
@@ -17918,6 +17930,148 @@ bool tglGpuRecSerialize(void *,void *,OSSerialize *serializer) {
  auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
+// Optional one-shot TGL experiment. Native generateFlip already drains stamps
+// after exitPSR for modes 2/3 and PSR exits. Use the same point, before this
+// flip's submitCommands/transaction, without changing the PSR result or mode.
+// Never wait on a recovery stack: finishStamp can itself restart a channel.
+namespace TGLFlipSync {
+static mach_vm_address_t original {}, returnPC {}, finish {};
+static uint32_t pending {};
+static uint64_t armedAt {};
+static constexpr uint32_t Spent=~0U;
+
+static void arm(void *channel,const TGLRecovery::Result &r,uint32_t sequence) {
+ if(!r.resetOK || r.engine!=0 || !r.affected || !sequence || sequence==Spent ||
+    !__atomic_load_n(&tglHost.startupDone,__ATOMIC_ACQUIRE))return;
+ auto owner=TGLRecovery::field<void *>(channel,0x18);
+ if(!owner || owner!=__atomic_load_n(&tglHost.owner,__ATOMIC_ACQUIRE))return;
+ uint64_t now; tglHostClock(&now);
+ uint64_t zero=0;
+ if(!now || !__atomic_compare_exchange_n(&armedAt,&zero,now,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))return;
+ uint32_t empty=0;
+ __atomic_compare_exchange_n(&pending,&empty,sequence,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+}
+
+static void onFlip(void *pipe,bool *exited,uintptr_t caller) {
+ auto seq=__atomic_load_n(&pending,__ATOMIC_ACQUIRE);
+ if(!seq || seq==Spent || caller!=returnPC || !pipe || !exited)return;
+ const auto calls=__atomic_load_n(&tglRecoveryCalls,__ATOMIC_ACQUIRE);
+ const auto returns=__atomic_load_n(&tglRecoveryReturns,__ATOMIC_ACQUIRE);
+ if(calls!=seq) {
+  if(__atomic_compare_exchange_n(&pending,&seq,Spent,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))
+   SYSLOG("igfx","TGL flip sync cancelled after recovery %u (calls %u returns %u)",seq,calls,returns);
+  return;
+ }
+ if(returns!=seq)return;
+ uint64_t now; tglHostClock(&now);
+ const auto start=__atomic_load_n(&armedAt,__ATOMIC_ACQUIRE);
+ if(!now || now<start)return;
+ const auto age=now-start;
+ // Uptime in ns. Delay through ordinary flips, never sleep here.
+ if(age>10000000000ULL) {
+  if(__atomic_compare_exchange_n(&pending,&seq,Spent,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))
+   SYSLOG("igfx","TGL flip sync expired after recovery %u (age %llu ns)",seq,static_cast<unsigned long long>(age));
+  return;
+ }
+ auto owner=TGLRecovery::field<void *>(pipe,0x88);
+ if(!owner || owner!=__atomic_load_n(&tglHost.owner,__ATOMIC_ACQUIRE) ||
+    TGLRecovery::field<uint32_t>(pipe,0x73D4)!=1)return;
+ // getEventMachine on the matched pipe follows pipe+88 -> owner+380.
+ auto machine=TGLRecovery::field<void *>(owner,0x380);
+ if(!machine || TGLRecovery::field<void *>(machine,0x10)!=owner)return;
+ const auto mode=TGLRecovery::field<uint32_t>(owner,0xF28);
+ const bool native=*exited || mode==2 || mode==3;
+ if(!native && age<1000000000ULL)return;
+ // Consume before calling out, including when the donor will do it itself.
+ if(!__atomic_compare_exchange_n(&pending,&seq,Spent,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))return;
+ if(native) {
+  SYSLOG("igfx","TGL flip sync deferred to native drain after recovery %u (mode %u exited %u)",seq,mode,unsigned(*exited));
+  return;
+ }
+ if(seq!=__atomic_load_n(&tglRecoveryCalls,__ATOMIC_ACQUIRE) ||
+    owner!=__atomic_load_n(&tglHost.owner,__ATOMIC_ACQUIRE)) {
+  SYSLOG("igfx","TGL flip sync cancelled at dispatch after recovery %u",seq);
+  return;
+ }
+ const auto result=reinterpret_cast<int (*)(void *,uint32_t)>(finish)(machine,0x2B);
+ SYSLOG("igfx","TGL flip sync after recovery %u returned %d",seq,result);
+}
+
+// The only admitted caller ignores RAX and consumes the original bool output.
+static void exitPSR(void *pipe,uint64_t address,bool *exited) {
+ FunctionCast(exitPSR,original)(pipe,address,exited);
+ onFlip(pipe,exited,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+}
+static __attribute__((noinline)) bool install(KernelPatcher &patcher,size_t index,mach_vm_address_t base,size_t size) {
+ const char *psr="__ZN18IGAccelDisplayPipe7exitPSREyPb";
+ auto symbol=[&](const char *name) {
+  const auto target=patcher.solveSymbol<mach_vm_address_t>(index,name,base,size);
+  patcher.clearError();
+  return target;
+ };
+ if(!tglGpuRec.registers || !__atomic_load_n(&tglNoPOSHEnabled,__ATOMIC_ACQUIRE) ||
+    size<0x8091E || symbol(psr)!=base+0x8089A ||
+    symbol("__ZN18IGAccelDisplayPipe12generateFlipEP12IOAccelEventjP16IOAccelResource2S3_")!=base+0x7FB6E ||
+    symbol("__ZN19IGAccelEventMachine15finishAllStampsEj")!=base+0x15DB0)return false;
+ auto bytes=reinterpret_cast<const uint8_t *>(base);
+ auto calls=[&](unsigned site,unsigned target) {
+  int32_t displacement;
+  memcpy(&displacement,bytes+site+1,sizeof(displacement));
+  return bytes[site]==0xE8 && int64_t(site)+5+displacement==target;
+ };
+ // Non-RIP-relative prologue, bool output, pipe argument, native skip
+ // branches, finish reason and accelerator event-machine load.
+ static const uint8_t entry[] {
+  0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,
+  0x28,0x49,0x89,0xD6};
+ if(memcmp(bytes+0x8089A,entry,sizeof(entry)))return false;
+ static const uint8_t output[] {
+  0x4D,0x85,0xF6,0x74,0x08,0x83,0x7D,0xD0,0x00,0x41,0x0F,0x95,0x06};
+ if(memcmp(bytes+0x80902,output,sizeof(output)))return false;
+ static const uint8_t pipe[] {
+  0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,
+  0x58,0x4D,0x89,0xC6,0x49,0x89,0xCF,0x41,0x89,0xD4,0x48,0x89,0x75,0xA0,0x49,0x89,
+  0xFD};
+ if(memcmp(bytes+0x7FB6E,pipe,sizeof(pipe)))return false;
+ static const uint8_t active[] {
+  0x41,0x83,0xBD,0xD4,0x73,0x00,0x00,0x01,0x0F,0x85,0xAA,0x00,0x00,0x00};
+ if(memcmp(bytes+0x7FBEA,active,sizeof(active)))return false;
+ static const uint8_t arguments[] {
+  0x41,0x89,0xDE,0x48,0x8D,0x55,0xD7,0x4C,0x89,0xEF,0x48,0x89,0x75,0xC0};
+ if(memcmp(bytes+0x7FC4D,arguments,sizeof(arguments)))return false;
+ static const uint8_t dispatch[] {
+  0x49,0x8B,0x85,0x88,0x00,0x00,0x00,0x8B,0x80,0x28,0x0F,0x00,0x00,0xB1,0x01,0x83,
+  0xF8,0x02,0x48,0x89,0x5D,0xC8,0x4C,0x89,0x75,0xB0,0x0F,0x84,0xC8,0x01,0x00,0x00,
+  0x83,0xF8,0x03,0x0F,0x94,0xC1,0x0F,0x84,0xBC,0x01,0x00,0x00,0x80,0x7D,0xD7,0x00,
+  0x0F,0x85,0xB2,0x01,0x00,0x00,0xC7,0x45,0xBC,0x00,0x00,0x00,0x00,0xE9,0xBE,0x01,
+  0x00,0x00};
+ if(memcmp(bytes+0x7FC60,dispatch,sizeof(dispatch)))return false;
+ // The 4-byte operand at 0x7FE4F is a KXLD relocation to
+ // IOAccelDisplayPipe::getEventMachine(); pin only the instruction prefix.
+ static const uint8_t eventMachine[] {
+  0x89,0x4D,0xBC,0x4C,0x89,0xEF,0xE8};
+ if(memcmp(bytes+0x7FE48,eventMachine,sizeof(eventMachine)))return false;
+ static const uint8_t reason[] {
+  0x48,0x89,0xC7,0xBE,0x2B,0x00,0x00,0x00};
+ if(memcmp(bytes+0x7FE53,reason,sizeof(reason)))return false;
+ static const uint8_t machine[] {
+  0x49,0x8B,0xBC,0x24,0x80,0x03,0x00,0x00,0xBE,0x2B,0x00,0x00,0x00};
+ if(memcmp(bytes+0x2B356,machine,sizeof(machine)))return false;
+ static const uint8_t sync[] {
+  0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x41,0x89,0xF4,0x48,0x89,
+  0xFB};
+ if(memcmp(bytes+0x15DB0,sync,sizeof(sync)))return false;
+ if(!calls(0x7FC5B,0x8089A) || !calls(0x7FE5B,0x15DB0) || !calls(0x2B363,0x15DB0))return false;
+ finish=base+0x15DB0;
+ returnPC=base+0x7FC60;
+ KernelPatcher::RouteRequest route(psr,exitPSR,original);
+ const bool ok=patcher.routeMultiple(index,&route,1,base,size) && original;
+ patcher.clearError();
+ if(ok)__atomic_store_n(&tglFlipArm,arm,__ATOMIC_RELEASE);
+ return ok;
+}
+}
+
 static __attribute__((noinline)) bool tglInstallGpuRegisters(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size,bool halt) {
  struct Site {const char *symbol;uint32_t offset;};
  static const Site sites[] {

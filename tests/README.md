@@ -311,6 +311,24 @@ execute kernel routing, establish scheduler locking or verify GPU retirement
 and display recovery on hardware.
 
 
+`tgl_flip_sync` compiles the production recovery entry, `TGLFlipSync` one-shot
+state machine and PSR callback for the optional `-wex-tgl-flip-sync` Sequoia
+Tiger Lake experiment. Native `IGAccelDisplayPipe::generateFlip` calls
+`finishAllStamps(eventMachine, 0x2B)` after `exitPSR` for modes 2/3 and PSR
+exits. The experiment arms once after a successful RCS recovery on the active
+owner, delays through ordinary flips for 1–10 seconds without sleeping on a
+recovery stack, and calls `finishAllStamps(machine, 0x2B)` at the same return
+PC before submitting the flip. Backward or zero clock reads must not consume
+the one-shot; native drains (including at age < 1 s), expiry past 10 s, and
+superseded recoveries spend it without calling `finishAllStamps`.
+`tgl_flip_sync_native` requires `--accelerator` and verifies the installer
+prerequisites, size bound, symbol offsets, route failure/null-original handling
+and guarded bytes (including the `0x7FE48..0x7FE4E` `getEventMachine` call
+prefix whose rel32 operand at `0x7FE4F` is KXLD-relocated). It does not run
+`finishTGLAccelerator`'s admission expression, kernel routing, `getEventMachine`
+itself or GPU/display behavior on hardware.
+
+
 `tgl_vdenc_cpp` checks legacy AVC VDEnc conversion within a padded native-owned
 segment against Intel media-driver 20.1.1 Gen9 KBL/Gen12 packet definitions and
 the Gen12 AVC writer. Preserve bound resource addresses, preceding/following

@@ -162,6 +162,7 @@
   "-wex-tgl-split-hdc": [],
   "-wex-tgl-no-posh": [],
   "-wex-mtl-poshfix": [],
+  "-wex-tgl-flip-sync": [],
   "-wex-tgl-gpurec": [],
   "-wex-tgl-gpurec-halt": [],
   "-wex-tgl-stampfix": [],

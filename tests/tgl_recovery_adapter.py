@@ -30,6 +30,7 @@ struct KernelPatcher;
 struct XE{
  static void wrapTGLRecovery(void *);
 };
+static void (*tglFlipArm)(void *,const TGLRecovery::Result &,uint32_t) {};
 static uint32_t tglRecoveryCalls{},tglRecoveryReturns{};
 static uint64_t tglRecoveryRecords[16][16]{};
 static TGLRecovery::StampOps tglRecoveryStamp{};
