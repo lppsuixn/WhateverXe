@@ -321,6 +321,10 @@ recovery stack, and calls `finishAllStamps(machine, 0x2B)` at the same return
 PC before submitting the flip. Backward or zero clock reads must not consume
 the one-shot; native drains (including at age < 1 s), expiry past 10 s, and
 superseded recoveries spend it without calling `finishAllStamps`.
+The replay also checks the diagnostic snapshot for one-shot eligibility,
+native deferral, expiry, supersession, nested recovery, return status and
+callback ring wrap. Callback times are CPU observations of the matched
+caller, not displayed frame times. No live kernel or frame rate is tested.
 `tgl_flip_sync_native` requires `--accelerator` and verifies the installer
 prerequisites, size bound, symbol offsets, route failure/null-original handling
 and guarded bytes (including the `0x7FE48..0x7FE4E` `getEventMachine` call

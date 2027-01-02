@@ -84,7 +84,7 @@ int syncAll(void *m,uint32_t reason){
  return -1;
 }
 void setup(){
- now=1;pending=0;armedAt=0;calls=originals=0;ok=true;psr=false;
+ memset(trace,0,sizeof(trace));now=1;pending=0;armedAt=0;calls=originals=0;ok=true;psr=false;
  tglRecoveryCalls=tglRecoveryReturns=0;
  tglHost={owner,true};tglFlipArm=arm;finish=uintptr_t(syncAll);original=uintptr_t(originalPSR);returnPC=42;
  field<void *>(channel,0x130)=ring;field<void *>(channel,0x18)=owner;
@@ -106,6 +106,14 @@ void replay(){
  now=armedAt+1000000000;onFlip(pipeData,&b,41);assert(!calls);
  onFlip(pipeData,&b,42);onFlip(pipeData,&b,42);
  assert(calls==1 && tglRecoveryCalls==2 && pending==Spent);
+ uint64_t live[160] {};
+ snapshot(live);
+ assert(live[0]==1 && live[1]==Spent && live[2]==1 && live[4]==1000000000 && live[7]==UINT64_MAX);
+ assert(live[16+3*ArmAttempt]==2 && live[16+3*Armed]==1 && live[16+3*AlreadyArmed]==1);
+ assert(live[16+3*EnterFinish]==1 && live[16+3*LeaveFinish]==1 && !live[16+3*Native]);
+ assert(live[16+3*LeaveFinish+2]==1 && live[16+3*LeaveFinish+1]==now);
+ for (unsigned n=0;n<65;++n) {++now;onFlip(pipeData,&b,42);}
+ snapshot(live);assert(live[96+((live[3]-1)&63)]==now && calls==1);
  // mode 1 and exact 10s boundary must still fire.
  setup();originals=1;b=false;field<uint32_t>(owner,0xf28)=1;
  XE::wrapTGLRecovery(channel);now=armedAt+10000000000ULL;
@@ -146,6 +154,10 @@ void replay(){
   onFlip(pipeData,&b,42);
   if(i>=4 && i<=6){b=false;field<uint32_t>(owner,0xf28)=0;onFlip(pipeData,&b,42);}
   if(i==10 || i==11 || i==12)assert(pending==Spent);
+  snapshot(live);
+  if(i==10)assert(live[16+3*Expired]==1);
+  if(i==11 || i==12)assert(live[16+3*Superseded]==1);
+  assert(live[16+3*EnterFinish]==0);
   assert(calls==0);
  }
 }

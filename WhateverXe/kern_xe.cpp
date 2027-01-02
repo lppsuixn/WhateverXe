@@ -759,7 +759,19 @@ static __attribute__((noinline)) bool tglQualifyNoPOSH(mach_vm_address_t address
   !memcmp(at(0xB0BC0),params,sizeof(params)) &&
   control==TGLNoPOSH::ControlRegister && lrca==TGLNoPOSH::LRCARegister;
 }
-namespace TGLFlipSync { static bool install(KernelPatcher &,size_t,mach_vm_address_t,size_t); }
+namespace TGLFlipSync {
+static bool install(KernelPatcher &,size_t,mach_vm_address_t,size_t);
+static void snapshot(uint64_t (&out)[160]);
+static bool serialize(void *,void *,OSSerialize *serializer) {
+ uint64_t data[160] {};
+ snapshot(data);
+ auto bytes=OSData::withBytes(data,sizeof(data));
+ if(!bytes)return false;
+ const bool ok=bytes->serialize(serializer);
+ bytes->release();
+ return ok;
+}
+}
 static bool tglInstallGpuRec(KernelPatcher &,size_t,mach_vm_address_t,size_t,bool,bool,bool);
 // Constructor return is before scheduler submission. This covers fresh RCS
 // images and safe-image clones; beginReset later restores the qualified image.
@@ -14219,6 +14231,10 @@ bool XE::finishTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_addr
 					if(!ready)SYSLOG("igfx","TGL flip sync unavailable (reg %d rec %d/%d host %d gt2 %d/%d os %d adln %d)",
 						registers,recoveryRequested,recoveryOK,hostOK,tglGT2Detected,tglGT2Ready,osOK,adlnDetected);
 					IORegistryEntry::getRegistryRoot()->setProperty("TGLFlipSyncReady",ready);
+					if(ready)if(auto data=OSSerializer::forTarget(nullptr,TGLFlipSync::serialize)) {
+						IORegistryEntry::getRegistryRoot()->setProperty("TGLFlipSyncLive",data);
+						data->release();
+					}
 				}
 				if(halt && !registers)IORegistryEntry::getRegistryRoot()->setProperty("TGLGpuRecHaltReady",false);
 			}
@@ -17940,60 +17956,111 @@ static uint32_t pending {};
 static uint64_t armedAt {};
 static constexpr uint32_t Spent=~0U;
 
+// Observation only. Slots 16..87 are [count, first uptime ns, first sequence]
+// per decision. Slots 96..159 contain recent generateFlip callback timestamps,
+// not completed frames. Readers never access device memory. A zero first time
+// with a nonzero count can indicate a writer in flight or an unavailable clock.
+enum Decision : unsigned {
+ ArmAttempt, ResetFailed, OtherEngine, MissingAffected, BadSequence, NotStarted,
+ WrongOwner, NoTime, AlreadyArmed, Armed, Unmatched, Superseded, Recovering,
+ BadTime, Expired, InactivePipe, BadMachine, TooEarly, RaceLost, Native,
+ DispatchCancelled, EnterFinish, LeaveFinish, ArmRace, DecisionCount
+};
+static_assert(16+3*DecisionCount<=96,"flip trace capacity");
+static uint64_t trace[160] {};
+static void record(Decision d,uint32_t seq) {
+ auto slot=trace+16+3*d;
+ if(__atomic_fetch_add(slot,1ULL,__ATOMIC_RELAXED)==0) {
+  uint64_t now; tglHostClock(&now);
+  __atomic_store_n(slot+2,uint64_t(seq),__ATOMIC_RELAXED);
+  __atomic_store_n(slot+1,now,__ATOMIC_RELEASE);
+ }
+}
+static void snapshot(uint64_t (&out)[160]) {
+ out[0]=1;
+ out[1]=__atomic_load_n(&pending,__ATOMIC_ACQUIRE);
+ out[2]=__atomic_load_n(&armedAt,__ATOMIC_ACQUIRE);
+ for(unsigned i=3;i<160;++i)out[i]=__atomic_load_n(trace+i,__ATOMIC_ACQUIRE);
+}
+
+
 static void arm(void *channel,const TGLRecovery::Result &r,uint32_t sequence) {
- if(!r.resetOK || r.engine!=0 || !r.affected || !sequence || sequence==Spent ||
-    !__atomic_load_n(&tglHost.startupDone,__ATOMIC_ACQUIRE))return;
+ record(ArmAttempt,sequence);
+ if(!r.resetOK)return record(ResetFailed,sequence);
+ if(r.engine!=0)return record(OtherEngine,sequence);
+ if(!r.affected)return record(MissingAffected,sequence);
+ if(!sequence || sequence==Spent)return record(BadSequence,sequence);
+ if(!__atomic_load_n(&tglHost.startupDone,__ATOMIC_ACQUIRE))return record(NotStarted,sequence);
  auto owner=TGLRecovery::field<void *>(channel,0x18);
- if(!owner || owner!=__atomic_load_n(&tglHost.owner,__ATOMIC_ACQUIRE))return;
+ if(!owner || owner!=__atomic_load_n(&tglHost.owner,__ATOMIC_ACQUIRE))return record(WrongOwner,sequence);
  uint64_t now; tglHostClock(&now);
  uint64_t zero=0;
- if(!now || !__atomic_compare_exchange_n(&armedAt,&zero,now,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))return;
+ if(!now)return record(NoTime,sequence);
+ if(!__atomic_compare_exchange_n(&armedAt,&zero,now,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))
+  return record(AlreadyArmed,sequence);
  uint32_t empty=0;
- __atomic_compare_exchange_n(&pending,&empty,sequence,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+ const bool armed=__atomic_compare_exchange_n(&pending,&empty,sequence,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+ record(armed?Armed:ArmRace,sequence);
 }
 
 static void onFlip(void *pipe,bool *exited,uintptr_t caller) {
  auto seq=__atomic_load_n(&pending,__ATOMIC_ACQUIRE);
- if(!seq || seq==Spent || caller!=returnPC || !pipe || !exited)return;
+ if(caller==returnPC) {
+  uint64_t stamp; tglHostClock(&stamp);
+  const auto n=__atomic_fetch_add(trace+3,1ULL,__ATOMIC_RELAXED);
+  __atomic_store_n(trace+96+(n&63),stamp,__ATOMIC_RELEASE);
+ }
+ if(!seq || seq==Spent)return;
+ if(caller!=returnPC || !pipe || !exited)return record(Unmatched,seq);
  const auto calls=__atomic_load_n(&tglRecoveryCalls,__ATOMIC_ACQUIRE);
  const auto returns=__atomic_load_n(&tglRecoveryReturns,__ATOMIC_ACQUIRE);
  if(calls!=seq) {
   if(__atomic_compare_exchange_n(&pending,&seq,Spent,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))
-   SYSLOG("igfx","TGL flip sync cancelled after recovery %u (calls %u returns %u)",seq,calls,returns);
+   { record(Superseded,seq);
+   SYSLOG("igfx","TGL flip sync cancelled after recovery %u (calls %u returns %u)",seq,calls,returns); }
   return;
  }
- if(returns!=seq)return;
+ if(returns!=seq)return record(Recovering,seq);
  uint64_t now; tglHostClock(&now);
  const auto start=__atomic_load_n(&armedAt,__ATOMIC_ACQUIRE);
- if(!now || now<start)return;
+ if(!now || now<start)return record(BadTime,seq);
  const auto age=now-start;
  // Uptime in ns. Delay through ordinary flips, never sleep here.
  if(age>10000000000ULL) {
   if(__atomic_compare_exchange_n(&pending,&seq,Spent,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))
-   SYSLOG("igfx","TGL flip sync expired after recovery %u (age %llu ns)",seq,static_cast<unsigned long long>(age));
+   { record(Expired,seq);
+   SYSLOG("igfx","TGL flip sync expired after recovery %u (age %llu ns)",seq,static_cast<unsigned long long>(age)); }
   return;
  }
  auto owner=TGLRecovery::field<void *>(pipe,0x88);
  if(!owner || owner!=__atomic_load_n(&tglHost.owner,__ATOMIC_ACQUIRE) ||
-    TGLRecovery::field<uint32_t>(pipe,0x73D4)!=1)return;
+    TGLRecovery::field<uint32_t>(pipe,0x73D4)!=1)return record(InactivePipe,seq);
  // getEventMachine on the matched pipe follows pipe+88 -> owner+380.
  auto machine=TGLRecovery::field<void *>(owner,0x380);
- if(!machine || TGLRecovery::field<void *>(machine,0x10)!=owner)return;
+ if(!machine || TGLRecovery::field<void *>(machine,0x10)!=owner)return record(BadMachine,seq);
  const auto mode=TGLRecovery::field<uint32_t>(owner,0xF28);
  const bool native=*exited || mode==2 || mode==3;
- if(!native && age<1000000000ULL)return;
+ if(!native && age<1000000000ULL)return record(TooEarly,seq);
  // Consume before calling out, including when the donor will do it itself.
- if(!__atomic_compare_exchange_n(&pending,&seq,Spent,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))return;
+ if(!__atomic_compare_exchange_n(&pending,&seq,Spent,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))return record(RaceLost,seq);
+ __atomic_store_n(trace+4,age,__ATOMIC_RELAXED);
+ __atomic_store_n(trace+5,uint64_t(mode),__ATOMIC_RELAXED);
+ __atomic_store_n(trace+6,uint64_t(*exited),__ATOMIC_RELAXED);
  if(native) {
+  record(Native,seq);
   SYSLOG("igfx","TGL flip sync deferred to native drain after recovery %u (mode %u exited %u)",seq,mode,unsigned(*exited));
   return;
  }
  if(seq!=__atomic_load_n(&tglRecoveryCalls,__ATOMIC_ACQUIRE) ||
     owner!=__atomic_load_n(&tglHost.owner,__ATOMIC_ACQUIRE)) {
+  record(DispatchCancelled,seq);
   SYSLOG("igfx","TGL flip sync cancelled at dispatch after recovery %u",seq);
   return;
  }
+ record(EnterFinish,seq);
  const auto result=reinterpret_cast<int (*)(void *,uint32_t)>(finish)(machine,0x2B);
+ __atomic_store_n(trace+7,uint64_t(int64_t(result)),__ATOMIC_RELEASE);
+ record(LeaveFinish,seq);
  SYSLOG("igfx","TGL flip sync after recovery %u returned %d",seq,result);
 }
 
