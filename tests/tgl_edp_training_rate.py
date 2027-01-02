@@ -159,6 +159,11 @@ class Replay:
             # Keep the call opcode, arguments and locations intact. Change only
             # the resolved callee at the fast training write.
             put(native.mem,0x1c82a,native.symbols[READ]-0x1c82e,'i')
+        if installation == 'wrong-retry-target':
+            # Keep the LightUpEDP caller executable for the control below.
+            # Only the cleanup call target is wrong at installation.
+            cleanup = native.mem[0x1c5f2:0x1c5f6]
+            put(native.mem,0x1c5f2,native.symbols[READ]-0x1c5f6,'i')
         if installation == 'retarget-counter':
             # An unrelated RIP-relative counter in the clock decision has
             # moved to a different writable word in the donor's data range.
@@ -166,6 +171,8 @@ class Replay:
         install = product.function('_fixtureInstallTrainingRate',C.c_bool,C.c_size_t,U64,C.c_size_t,PTR,U32)
         ready = install(17,native.base,len(native.mem),self.addr(self.controller),panel_mask)
         self.check_callbacks()
+        if installation == 'wrong-retry-target':
+            native.mem[0x1c5f2:0x1c5f6] = cleanup
         assert ready == (installation not in ('wrong-callee','no-probe-route','fail-fast-patch') and not baseline), (
             'production route',self.installed,self.blocked)
         assert all(symbol in self.installed for symbol in (READ,WRITE,TRAIN)), self.installed
@@ -1125,7 +1132,86 @@ def check_published_automatic_rate(product, donor):
     print('PASS native link attribute sees the same published maximum as automatic planning between requests')
 
 
+class RetryReplay(Replay):
+    def read_aux(self, port, reg, data, length):
+        if reg == 0x202 and length == 6:
+            if self.sink[0x102] == 0x21:
+                self.starts += 1
+                value = '010080010000'
+            elif self.starts <= self.failures:
+                self.polls += 1
+                if self.case == 'aux-error' and self.polls == 2:
+                    return AUX_ERROR
+                value = '01008001%02x00' % min((self.polls-1)*4,12)
+            else:
+                value = '070081010000'
+            C.memmove(data,bytes.fromhex(value),6)
+            return 0
+        return super().read_aux(port,reg,data,length)
+
+    def write_aux(self,port,reg,data,length):
+        result = super().write_aux(port,reg,data,length)
+        if reg == 0x102 and not self.sink[reg]:
+            if self.case == 'stop-error':
+                return AUX_ERROR
+            if self.case == 'plan-change':
+                put(self.port,0x128,0x0a,'I')
+        return result
+
+    def attempt(self,failures,case):
+        self.starts = self.polls = 0
+        self.failures, self.case = failures, case
+        port = self.prepare(SHARP)
+        assert self.probe(port) == 0
+        assert self.source(port)[:2] == (0x14,1)
+        path, fb = bytearray(0x3800), bytearray(0x4b00)
+        put(path,0x3648,port)
+        put(path,0x32b0,self.addr(fb))
+        put(fb,0x4a40,C.addressof(self.access))
+        self.native.override(PATH,self.callback(PTR,(),lambda: self.addr(path)))
+        methods = (U64*64)()
+        for off in (0x128,0x140,0x188):
+            methods[off//8] = self.callback(U32,(),lambda: 0)
+        put(self.port,0,C.addressof(methods))
+        put(self.port,0x130,400,'I')
+        self.port[0x12] = 1
+        self.native.override('__ZN14AppleIntelPort14readRegister32Ej',self.callback(U32,(),lambda: 0))
+        self.native.override('__ZN14AppleIntelPort15writeRegister32Ejj',self.callback(None,(),lambda: None))
+        self.native.override('__ZN31AppleIntelFramebufferController12CallBackAGDCE31kAGDCRegisterLinkControlEvent_tmj',
+                             self.callback(U32,(),lambda: 0))
+        self.aux.clear()
+        if case == 'other-caller':
+            result = self.train(port,0)
+        else:
+            # Execute the native LightUpEDP argument setup and call with a
+            # fixture prologue/epilogue. Leave the entire normal trainer intact.
+            self.native.mem[0x506e4:0x506e9] = bytes.fromhex('41544989fc')
+            self.native.mem[0x506f8:0x506fb] = bytes.fromhex('415cc3')
+            light = C.CFUNCTYPE(U32,PTR)(self.native.base+0x506e4)
+            result = light(self.addr(path))
+        self.check_callbacks()
+        return result, self.starts, sum(op=='W' and reg==SELECT for op,reg,_ in self.aux)
+
+
+def check_edp_retry(product,donor):
+    for failures,case,expected in [
+        (0,'first-pass',(0,1,1)),
+        (1,'recovered',(0,2,2)),
+        (2,'persistent',(PHASE_ERROR,2,2)),
+        (1,'other-caller',(PHASE_ERROR,1,1)),
+        (1,'wrong-retry-target',(PHASE_ERROR,1,1)),
+        (1,'aux-error',(PHASE_ERROR,1,1)),
+        (1,'plan-change',(PHASE_ERROR,1,1)),
+        (1,'stop-error',(PHASE_ERROR,1,1)),
+    ]:
+        replay = RetryReplay(product,donor,installation=case)
+        actual = replay.attempt(failures,case)
+        assert actual == expected, (case, actual, replay.polls, replay.aux)
+        print('PASS eDP retry',case,actual,flush=True)
+
+
 def run_cases(product, donor):
+    check_edp_retry(product,donor)
     check_table_cache(product,donor)
     check_staged_table_retry(product,donor)
     check_ceiling_refresh_retry(product,donor)
@@ -1197,11 +1283,17 @@ def run_cases(product, donor):
         assert replay.native_calls == [('normal',AUX_ERROR)]
         assert replay.aux == [('W',BANK_WIDTH,b'\x14\x81')], replay.aux
     port = replay.prepare(SHARP,ddi=1,port_type=1)
-    replay.probe(port)
-    replay.source(port)
+    assert replay.probe(port) == 0
+    # A table-only external sink gives the legacy automatic planner no
+    # bandwidth. The port guard rejects zero lanes before any AUX write.
+    assert replay.source(port) == (0,0,0)
     replay.aux.clear()
-    replay.run_training(port)
-    assert len(replay.aux) == 1 and replay.aux[0][:2] == ('W',BANK_WIDTH), replay.aux
+    assert replay.run_training(port) == NOT_READY and not replay.aux
+    # An explicit valid external plan must still reach the native writer.
+    assert replay.source(port,0x0a,lane_count=2) == (0x0a,2,270000000)
+    replay.aux.clear()
+    assert replay.run_training(port) == 0
+    assert replay.aux == [('W',BANK_WIDTH,b'\x0a\x02')], replay.aux
     print('PASS existing legacy eDP, extended legacy caps and external DP bypass')
 
     # Native explicit HBR is usable before a capability probe, and a failed

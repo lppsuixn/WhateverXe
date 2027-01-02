@@ -15328,6 +15328,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				patcher.clearError();
 				tglTrainingRateReady = routed && trainingFrame && processTGLTrainingRate(patcher,index,address,size);
 				IORegistryEntry::getRegistryRoot()->setProperty("WEXTGLTrainingRateReady",tglTrainingRateReady);
+                IORegistryEntry::getRegistryRoot()->setProperty("TGLEDPTrainingRetryReady",tglTrainingRateReady && tglEDPRetryReady);
     if(auxKnown && routed && orgTGLReadAUX && orgTGLWriteAUX){
      KernelPatcher::RouteRequest route(names[2],wrapTGLI2CAUX,orgTGLI2CAUX);
      tglBootstrapAUXReady=patcher.routeMultiple(index,&route,1,address,size);
@@ -22438,7 +22439,7 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 	auto caller = __builtin_return_address(0);
 	tglObservePath(port, nullptr, 0, false, 0, request != nullptr, caller);
 	const auto token = tglTrainingScopes.enter(reinterpret_cast<uintptr_t>(current_thread()));
-	const auto r = trainTGLPanel(port, request);
+	const auto r = trainTGLPanel(port, request, reinterpret_cast<uintptr_t>(caller));
 	tglTrainingScopes.leave(token);
  tglAUXRecord(port,10,true,r,0,0);
 	SYSLOG("igfx", "TGL330 port-training return result=%x", r);
@@ -23581,6 +23582,21 @@ bool XE::processTGLTrainingRate(KernelPatcher &patcher,size_t index,mach_vm_addr
     patcher.clearError();
     if (!routed || !orgTGLDPCDInfo)
         return false;
+    // Optional retry only at LightUpEDP(path->port, nullptr), after the
+    // normal trainer has stopped the sink pattern and returned to its caller.
+    // A different call site must not disable rate programming.
+    if (xeProfile.family == XELP::Family::TigerLake) {
+        constexpr uint8_t args[] {0x49,0x8b,0xbc,0x24,0x48,0x36,0,0,0x31,0xf6};
+        constexpr uint8_t result[] {0x41,0x89,0xc6,0x85,0xc0};
+        constexpr uint8_t poll[] {0x4c,0x89,0xef,0xbe,2,2,0,0,0x48,0x8d,0x55,0xc0,0xb9,6,0,0,0};
+        constexpr uint8_t stop[] {0x48,0x8d,0x55,0xd7,0xc6,2,0,0x4c,0x89,0xef,0xbe,2,1,0,0,0xb9,1,0,0,0};
+        const auto call = [&](uintptr_t offset,uintptr_t target) {
+            return XELPCall::targets(reinterpret_cast<const uint8_t *>(image+offset),5,image+offset,target);
+        };
+        tglEDPRetryReady = matches(0x506e9,args,sizeof(args)) && call(0x506f3,image+normalTrainingEntry) &&
+            matches(0x506f8,result,sizeof(result)) && matches(0x1c364-sizeof(poll),poll,sizeof(poll)) &&
+            call(0x1c364,read) && matches(0x1c5dd,stop,sizeof(stop)) && call(0x1c5f1,write);
+    }
     tglTrainingRateEnds[0] = image+normalExit;
     tglTrainingRateEnds[1] = image+fastExit;
     const uintptr_t bridges[] {
@@ -23715,7 +23731,28 @@ struct TGLPanelProbeInput {
     bool previousRateRemoved {};
 };
 
+// Per-attempt receipt. Only the synchronous owner may append to it.
+struct TGLPanelEQ {
+    unsigned polls {};
+    bool watching {}, stopped {};
+    void observe(uintptr_t pc,bool write,uint32_t reg,const void *data,uint32_t length,uint32_t error) {
+        if (!watching) return;
+        const auto bytes = static_cast<const uint8_t *>(data);
+        if (error || !data || stopped) {
+            watching = false;
+        } else if (!write && pc == 0x1c369) {
+            // One active lane: CR_DONE alone, no EQ/symbol lock or alignment.
+            if (reg != 0x202 || length != 6 || (bytes[0]&7) != 1 || (bytes[2]&1) || ++polls > 6)
+                watching = false;
+        } else if (write && reg == 0x102 && length == 1 && !bytes[0]) {
+            stopped = pc == 0x1c5f6 && polls == 6;
+            if (!stopped) watching = false;
+        }
+    }
+};
+
 struct TGLPanelRateState {
+    TGLPanelEQ eq {};
     uintptr_t thread {};
     void *controller {}, *port {}, *tablePort {}, *canceledProbe {};
     TGLPanelCapabilities caps {};
@@ -24079,7 +24116,7 @@ __attribute__((used)) EDPTrainingRate::WriteOutcome XE::writeTGLTrainingRate(voi
     return {slot->trainingError ? self->tglTrainingRateEnds[site] : next,slot->trainingError};
 }
 
-uint32_t XE::trainTGLPanel(void *port,void *request) {
+uint32_t XE::trainTGLPanel(void *port,void *request,uintptr_t caller) {
     using namespace EDPTrainingRate::NativePort;
     using Display13FBMemory::field;
     auto self = callbackXE;
@@ -24113,7 +24150,27 @@ uint32_t XE::trainTGLPanel(void *port,void *request) {
     slot.trainingError = 0;
     slot.nextTableRate = -1;
     slot.automaticRateRemoved = false;
-    const auto result = original(port,request);
+    slot.eq = {};
+    slot.eq.watching = self->tglEDPRetryReady && !request && caller == tglConnectionImage+0x506f8 &&
+        slot.plan.lanes == 1 && field<uint8_t>(port,0x117) == 0;
+    auto result = original(port,request);
+    const bool exhausted = slot.eq.watching && slot.eq.stopped;
+    slot.eq.watching = false;
+    // Keep the same panel reservation across both attempts. The first
+    // trampoline has already unwound, including its native cleanup delay.
+    // Repeat the full rate-table commit and readback, never reuse success.
+    if (exhausted && result == uint32_t(kIOReturnError) && !slot.trainingError && slot.committed &&
+        !slot.automaticRateRemoved && self->tglObservationController == slot.controller &&
+        self->tglTrainingPanel(port) == ddi && field<const uint8_t *>(port,0x548) == config &&
+        field<const void *>(port,0x578) == access && field<uint8_t>(port,capsValid) == 1 &&
+        !field<uint8_t>(port,0x117) && tglPanelSourceCeiling(slot.controller,config) == slot.trainingCeiling &&
+        TGLPanelLinkPlan::read(port) == slot.plan) {
+        slot.committed = false;
+        slot.nextTableRate = -1;
+        tglAUXRecord(port,15,false,result,ddi,slot.plan.rate);
+        result = original(port,request);
+        tglAUXRecord(port,15,true,slot.trainingError ? slot.trainingError : result,ddi,slot.plan.rate);
+    }
     // Leave the current native plan intact through training. Once it has
     // returned, publish a qualified observation for native capability readers.
     const auto maximum = field<uint8_t>(port,maxRateCode);
@@ -24237,6 +24294,8 @@ uint32_t XE::wrapTGLReadAUX(void *port, uint32_t address, void *data, uint32_t l
 		return FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX)(port, address, data, length);
 	});
 	tglDPCDRecord(port, address, data, length, false, true, r, caller);
+    if (auto slot = activeTGLPanelRate(port); slot && slot->training && slot->eq.watching)
+        slot->eq.observe(tglConnectionCaller(caller),false,address,data,length,r);
 	captureTGLTrainingCaps(port,address,data,length,reinterpret_cast<uintptr_t>(caller),r);
 	return r;
 }
@@ -24253,6 +24312,8 @@ uint32_t XE::sendTGLAUXWrite(void *port,uint32_t address,void *data,uint32_t len
 		return FunctionCast(wrapTGLWriteAUX, callbackXE->orgTGLWriteAUX)(port, address, data, length);
 	});
 	tglDPCDRecord(port, address, data, length, true, true, r, caller);
+    if (auto slot = activeTGLPanelRate(port); slot && slot->training && slot->eq.watching)
+        slot->eq.observe(tglConnectionCaller(caller),true,address,data,length,r);
 	return r;
 }
 

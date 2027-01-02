@@ -48,7 +48,15 @@ operands are decoded independently. A model of the sink enforces eDP 1.4's
 selector rule while legacy bandwidth is nonzero. The [Latitude 7420
 table](https://github.com/b00t0x/WhateverXe/issues/21#issuecomment-6779684998)
 and [Sharp table](https://github.com/b00t0x/WhateverXe/issues/154) supply
-the slot and line-rate expectations. Rate admission, shifted slots, a lower
+the slot and line-rate expectations. For a one-lane table panel, replay the
+LightUpEDP call through the complete normal trainer with modeled AUX and PHY
+callbacks. Require a fresh rate commit once after six CR-only EQ replies and
+successful pattern cleanup. Preserve first success, persistent failure, AUX
+errors, plan changes, unrelated callers and mismatched cleanup callees.
+For an external table-only sink require zero AUX writes with zero planned
+lanes, then a native bandwidth write for an explicit two-lane plan.
+This does not exercise the surrounding power transition or physical link.
+Rate admission, shifted slots, a lower
 explicit native request, the board's 3.24 Gbit/s mode, extended caps and
 recovery from base fallback, preservation of a usable base cache when
 refresh reads or table qualification fail, table-only cache hits without AUX

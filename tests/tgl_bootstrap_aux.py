@@ -6,8 +6,9 @@ repo=Path(__file__).resolve().parents[1]
 s=(repo/'WhateverXe/kern_xe.cpp').read_text()
 state=s[s.index('struct TGLTCBootstrapState'):s.index('static void tglTCBootstrapRun(')]
 adapter=s[s.index('struct TGLBootstrapAUXStats'):s.index('static bool tglBootstrapAUXSerialize(')]
+eq=s[s.index('struct TGLPanelEQ {'):s.index('struct TGLPanelRateState {')]
 wrappers=s[s.index('uint32_t XE::wrapTGLReadAUX('):s.index('uint32_t XE::wrapTGLTrainingPattern(')]
 with tempfile.TemporaryDirectory(prefix='tgl-bootstrap-aux-') as directory:
- d=Path(directory);(d/'adapter.inc').write_text(state+adapter);(d/'wrappers.inc').write_text(wrappers)
- subprocess.run(['clang++','-std=c++14','-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer','-I',str(d),'-I',str(repo/'WhateverXe'),str(repo/'tests/tgl_bootstrap_aux_fixture.cpp'),'-o',str(d/'check')],check=True)
+ d=Path(directory);(d/'adapter.inc').write_text(state+adapter+eq);(d/'wrappers.inc').write_text(wrappers)
+ subprocess.run(['clang++','-std=c++17','-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer','-I',str(d),'-I',str(repo/'WhateverXe'),str(repo/'tests/tgl_bootstrap_aux_fixture.cpp'),'-o',str(d/'check')],check=True)
  subprocess.run([str(d/'check')],check=True)

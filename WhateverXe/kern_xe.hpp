@@ -831,7 +831,7 @@ private:
 	uintptr_t tglTrainingCapsCallers[3] {}, tglTrainingRateWriters[2] {}, tglTrainingRateEnds[2] {};
 	uintptr_t tglRefreshD0Write {}, tglRefreshD0Read {}, tglRefreshOptionalRead {};
 	uintptr_t tglRefreshDscShort {}, tglRefreshDscLong {}, tglRefreshRateTable {};
-	bool tglTrainingRateReady {};
+	bool tglTrainingRateReady {}, tglEDPRetryReady {};
 	bool processTGLTrainingRate(KernelPatcher &,size_t,mach_vm_address_t,size_t);
 	unsigned tglTrainingPanel(void *port) const;
 	static uint32_t wrapTGLDPCDInfo(void *port);
@@ -841,7 +841,7 @@ private:
 	static EDPTrainingRate::WriteOutcome writeTGLTrainingRate(void *,void *,unsigned) asm("_wexTGLTrainingRateWrite");
 	static uint32_t programTGLPanelRate(void *port,const uint8_t *bytes);
 	static uint32_t sendTGLAUXWrite(void *port,uint32_t address,void *data,uint32_t length,void *caller);
-	static uint32_t trainTGLPanel(void *port,void *request);
+	static uint32_t trainTGLPanel(void *port,void *request,uintptr_t caller);
 
 	bool tglBootstrapAUXReady {};
 	static uint32_t wrapTGLPortTraining(void *port, void *request);

@@ -20,6 +20,10 @@ constexpr uint32_t kIOReturnNotReady=0xe00002d8;
 #include "adapter.inc"
 #define FunctionCast(f,p) reinterpret_cast<decltype(&f)>(p)
 template<class... T> void tglDPCDRecord(T...){}
+// TC bootstrap has no active internal-panel training transaction.
+struct PanelSlot {bool training; TGLPanelEQ eq;};
+PanelSlot *activeTGLPanelRate(void *) {return nullptr;}
+uint32_t tglConnectionCaller(void *) {assert(false);return UINT32_MAX;}
 struct XE {
  bool tglBootstrapAUXReady {};uintptr_t orgTGLReadAUX {},orgTGLWriteAUX {},orgTGLI2CAUX {};
  // This fixture exercises TC AUX nesting. The panel adapter is covered
